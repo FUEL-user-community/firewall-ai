@@ -146,3 +146,33 @@ def test_extract_compact_self_trap_supports_native_thoughts() -> None:
     assert _extract_compact_self_trap([{"raw_reasoning": "**Check routing**\nNext look at NAT"}]) == "thought   : Check routing"
     assert _extract_compact_self_trap([{"raw_reasoning": "SELF_TRAP: Watch DNAT"}]) == "self_trap : Watch DNAT"
     assert _extract_compact_self_trap([]) == ""
+
+
+def test_run_models_list_prints_available_models_without_leaking_key(monkeypatch, tmp_path, capsys) -> None:
+    import google.genai as genai_sdk
+    import neo_cli
+
+    fake_secret = "AIzaTestSecretKeyDoNotPrint1234567890"
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"GEMINI_API_KEY={fake_secret}\nGEMINI_MODEL=gemini-2.5-pro\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GEMINI_API_KEY", fake_secret)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-pro")
+
+    class _FakeModels:
+        def list(self):
+            return [
+                SimpleNamespace(name="models/gemini-2.5-pro", supported_actions=["generateContent"]),
+                SimpleNamespace(name="models/gemini-3.6-flash", supported_actions=["generateContent"]),
+                SimpleNamespace(name="models/embedding-001", supported_actions=["embedContent"]),
+            ]
+
+    monkeypatch.setattr(genai_sdk, "Client", lambda api_key: SimpleNamespace(models=_FakeModels()))
+
+    rc = neo_cli._run_models_list()
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "gemini-2.5-pro" in out
+    assert "gemini-3.6-flash" in out
+    assert "embedding-001" not in out
+    assert fake_secret not in out

@@ -36,6 +36,7 @@ Verify configuration and run:
 
 ```bash
 python neo_cli.py --check
+python neo_cli.py --models        # List valid Gemini model IDs for your API key
 python neo_cli.py -q "check management permitted-ip and zero-hit security rules"
 python neo_cli.py                 # Standalone XML-API REPL (Windows / Linux / macOS)
 python3 neo_cli.py --ssh fw-hq    # Symbiotic OpenSSH PTY + inline @ diagnostics (POSIX)

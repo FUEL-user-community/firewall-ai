@@ -84,6 +84,56 @@ def read_coalesced_input(prompt_str: str) -> str:
     return "\n".join(lines)
 
 
+def _resolve_env_file() -> Path:
+    """Prefer CWD `.env` when present so standalone or multi-checkout invocations pick up local config."""
+    cwd_env = Path.cwd() / ".env"
+    if cwd_env.is_file():
+        return cwd_env
+    return REPO_ROOT / ".env"
+
+
+def _run_models_list() -> int:
+    """List live Gemini `generateContent` model IDs available to the configured `GEMINI_API_KEY`."""
+    from core.pipeline.model_config import get_gemini_model
+
+    env_file = _resolve_env_file()
+    load_dotenv(dotenv_path=env_file, override=True)
+    current_model = get_gemini_model()
+    print(f"ENV: {env_file} ({'found' if env_file.is_file() else 'missing'})")
+    print(f"Configured GEMINI_MODEL: {current_model}")
+
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if not api_key:
+        print(f"{C_RED}[FAIL]{C_RESET} GEMINI_API_KEY is missing. Set it in {env_file}.")
+        return 1
+
+    try:
+        from google import genai as genai_sdk
+
+        client = genai_sdk.Client(api_key=api_key)
+        models = sorted({
+            str(getattr(m, "name", "")).removeprefix("models/")
+            for m in client.models.list()
+            if "generateContent" in (getattr(m, "supported_actions", None) or [])
+            and "gemini" in str(getattr(m, "name", "")).lower()
+        })
+    except Exception as exc:
+        err_msg = str(exc).replace(api_key, "[REDACTED]")
+        print(f"{C_RED}[FAIL]{C_RESET} Could not list Gemini models: {err_msg}")
+        return 1
+
+    if not models:
+        print(f"{C_YELLOW}No generateContent Gemini models returned for this API key.{C_RESET}")
+        return 1
+
+    print(f"\nAvailable Gemini models ({len(models)}):")
+    for m_id in models:
+        marker = f"  {C_GREEN}<- current{C_RESET}" if m_id == current_model else ""
+        print(f"  {m_id}{marker}")
+    print(f"\nSet GEMINI_MODEL=<id> in {env_file}")
+    return 0
+
+
 def _run_preflight_check() -> int:
     """Validate prompt integrity, Gemini config, mounted tool count, and firewall registry."""
     from core.integrations.secrets import get_secret
@@ -138,7 +188,7 @@ def bootstrap_secure_runtime(
     tty_guard_factory: Optional[Callable[[], Any]] = None,
 ):
     """Load `.env`, tighten permissions, initialize clients + `CoreBrain`, and seal secrets."""
-    env_file = REPO_ROOT / ".env"
+    env_file = _resolve_env_file()
     load_dotenv(dotenv_path=env_file, override=True)
     os.environ["HITL_MODE"] = "terminal"
 
@@ -311,7 +361,7 @@ def run_symbiotic_ssh(ssh_spec: str, explicit_device: Optional[str] = None) -> i
     import termios
     import tty
 
-    load_dotenv(dotenv_path=REPO_ROOT / ".env", override=True)
+    load_dotenv(dotenv_path=_resolve_env_file(), override=True)
     ssh_target, resolved_dev = resolve_ssh_target(ssh_spec, explicit_device=explicit_device)
     stdin_fd = sys.stdin.fileno()
     is_tty = os.isatty(stdin_fd)
@@ -621,6 +671,7 @@ def main() -> int:
     parser.add_argument("--ssh", type=str, default=None, metavar="ALIAS_OR_HOST", help="Wrap OpenSSH in a POSIX PTY ('--ssh fw-hq')")
     parser.add_argument("--device", type=str, default=None, help="Target firewall alias from config/devices.yaml")
     parser.add_argument("--check", action="store_true", help="Run pre-flight configuration check and exit")
+    parser.add_argument("--models", action="store_true", help="List available Gemini models for your API key and exit")
     parser.add_argument("-q", "--query", type=str, default=None, help="Execute a single query and exit")
     parser.add_argument("--verbose", action="store_true", help="Show INFO-level internal pipeline logs")
     args = parser.parse_args()
@@ -631,8 +682,11 @@ def main() -> int:
         datefmt="%H:%M:%S",
     )
 
+    if args.models:
+        return _run_models_list()
+
     if args.check:
-        load_dotenv(dotenv_path=REPO_ROOT / ".env", override=True)
+        load_dotenv(dotenv_path=_resolve_env_file(), override=True)
         return _run_preflight_check()
 
     if args.ssh:

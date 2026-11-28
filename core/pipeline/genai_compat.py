@@ -117,7 +117,7 @@ class _GenaiV2CompatChat:
             kw["tool_config"] = self._types.ToolConfig(
                 function_calling_config=self._types.FunctionCallingConfig(mode="NONE")
             )
-        if "gemini-3" in self._model_name.lower():
+        if any(tag in self._model_name.lower() for tag in ("gemini-3", "gemini-4")):
             kw["thinking_config"] = self._types.ThinkingConfig(
                 include_thoughts=True,
                 thinking_level=self._thinking_level,

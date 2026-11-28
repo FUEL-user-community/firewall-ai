@@ -378,9 +378,10 @@ class CoreBrain:
             err_txt = str(exc)
             if "404" in err_txt and ("models/" in err_txt or "not found" in err_txt.lower()):
                 bad_model = getattr(self, "model_name", get_gemini_model())
+                detail = " ".join(err_txt.split())[:220]
                 return None, (
-                    f"[MODEL NOT FOUND] GEMINI_MODEL='{bad_model}' returned HTTP 404. "
-                    "Fix GEMINI_MODEL in .env (e.g. 'gemini-3.1-pro-preview' or 'gemini-2.5-pro')."
+                    f"[MODEL NOT FOUND] GEMINI_MODEL='{bad_model}' returned HTTP 404 ({detail}). "
+                    "Run 'python3 neo_cli.py --models' to list valid models for your key and update GEMINI_MODEL in .env."
                 )
             logger.exception(f"[{state.trace_id}] Initial investigation turn failed: {exc}")
             return None, "An internal error occurred during initial investigation. Run with --verbose for details."
