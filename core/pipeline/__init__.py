@@ -1,4 +1,1 @@
-"""
-Pipeline Module
-Core engine components for context management, tool execution, and prompt synthesis.
-"""
+"""Gemini model adapter, prompt integrity loader, tool execution, and synthesis."""

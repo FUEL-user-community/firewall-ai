@@ -1,20 +1,18 @@
-# Credentials & Secrets (CRITICAL)
+# Credentials & Secrets
 .env
 .env.backup
 .env.*
 !.env.example
-core/service_account.json
 **/*.json
 !package.json
 !tsconfig.json
 
-# Scratch & Temporary Files
-scratch/
-causal_threat_graph_*
-
 # Python
 __pycache__/
 *.pyc
+*.egg-info/
+build/
+dist/
 venv/
 env/
 
@@ -24,32 +22,15 @@ env/
 *.db-shm
 *.db-wal
 *.sqlite
-storage/audit_log.jsonl
-discord_temp.yaml
 temp_*
 
-# Cached Firewall Config (contains live security policies — NEVER commit)
+# Cached Firewall Config
 config/running_config.xml
 config/running_config.yaml
 
-# Legacy Archive (not active code — keep local, don't push)
-_legacy/
-
 # OS
 .DS_Store
-!core_defense/config/*.json
 
-!certification_report.json
-
-# Internal Audit & Polish Review Notes (Keep local)
+# Internal Notes
 *_review.md
 *_audit.md
-
-# Landing Site (Deployed separately)
-landing_site/
-
-# Dual-Slot Worktrees & Shared Persistent State
-.slots/
-.state/
-
-

@@ -1,10 +1,9 @@
 target-version = "py310"
 line-length = 140
-extend-exclude = ["_legacy", ".slots", ".state"]
 
 [lint]
-# Correctness-focused set: pyflakes (F) + syntax errors (E9) + mutable-default bugs (B006/B008).
-select = ["F", "E9", "B006", "B008"]
-
-[lint.per-file-ignores]
-"tests/*" = ["F841"]
+# Correctness + architectural hygiene:
+# pyflakes (F), import/statement discipline (E4/E7/E9), whitespace (W291/W292),
+# flake8-bugbear (B), exec/eval bans (S102/S307), silent-catch ban (S110),
+# mutable class attributes (RUF012), unused noqa (RUF100).
+select = ["F", "E4", "E7", "E9", "W291", "W292", "B", "S102", "S110", "S307", "RUF012", "RUF100"]

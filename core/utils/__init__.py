@@ -1,1 +1,1 @@
-# Utils — Standalone utilities
+"""XML-to-YAML structural conversion utilities."""

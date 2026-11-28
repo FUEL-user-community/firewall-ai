@@ -1,1 +1,1 @@
-# Integrations — Secrets management and usage tracking
+"""Credential loading and runtime secret sealing integrations."""

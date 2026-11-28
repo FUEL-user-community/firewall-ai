@@ -1,2 +1,1 @@
-# Core Package
-# This file marks the 'core' directory as a Python package.
+"""Core package for the PAN-OS diagnostic harness."""

@@ -1,205 +1,195 @@
 """
-PAN-OS Log & Report Query Module
-Extracted from pan_tools.py — uses PanOSClientPool for multi-firewall support.
+PAN-OS Log, Report & Live App Analytics Queries.
 
-Contains: execute_log_query, execute_report_query, execute_report_discovery, execute_live_app_analytics
+Handles async XML-API log/report jobs (`type=log`, `type=report`) and session-table
+application aggregation (`show session analytics`) with >2,000-session HITL gating.
 """
 
-import logging
-import xml.etree.ElementTree as ET
 from collections import Counter
+import logging
+import re
+import xml.etree.ElementTree as ET
+from typing import Optional
+
 from core.panos.client import PanOSClientPool
+from core.safety.hitl import confirm_unbounded_session_dump
 from core.utils.xml_to_yaml import ToxicXmlSanitizer
 
 logger = logging.getLogger(__name__)
 
 
 def _get_pool() -> PanOSClientPool:
-    """Get the connection pool singleton."""
     return PanOSClientPool.get_instance()
 
 
-def execute_log_query(log_type: str, filter_query: str = None, target_device: str = None) -> str:
-    """
-    Queries the firewall's log database and returns matching entries.
-    Handles async job polling automatically.
-
-    Use this when asked: "Show me traffic logs", "What was denied?", "Show denied traffic",
-    "What got blocked in the last hour?", "Search logs for 10.0.0.5",
-    "Show me threat logs", "What applications were seen?",
-    "Show me logs where the app is not-applicable", "Find dropped connections".
-
-    Args:
-        log_type (str): The log type to query. Common values:
-            'traffic' — firewall traffic logs (allowed, denied, dropped)
-            'threat'  — threat prevention logs (IPS, antivirus, anti-spyware)
-            'system'  — system events (commits, HA, auth)
-            'config'  — configuration change audit trail
-        filter_query (str): Optional PAN-OS log filter expression. Examples:
-            '( app eq not-applicable )'
-            '( addr.src eq 10.0.0.5 ) and ( dport eq 443 )'
-            '( action eq deny )'
-            '( app eq unknown-tcp )'
-        target_device (str): Device name from fleet inventory. Uses default if not specified.
-    """
+def execute_log_query(
+    log_type: str,
+    filter_query: Optional[str] = None,
+    limit: int = 20,
+    target_device: Optional[str] = None,
+) -> str:
+    """Query the PAN-OS log database (`traffic`, `threat`, `system`, `config`, `url`, `wildfire`, `data`, `hipmatch`)."""
     client = _get_pool().get_client(target_device)
 
     try:
-        clean_log_type = (log_type or 'traffic').strip().lower()
+        clean_log_type = (log_type or "traffic").strip().lower()
         eff_filter = (filter_query or "").strip()
         if eff_filter.lower() in ("direction equal backward", "direction equal forward"):
             eff_filter = ""
-        status, result = client.execute_log(log_type=clean_log_type, query=eff_filter, nlogs=20)
+        try:
+            n_rows = max(1, min(int(limit or 20), 100))
+        except (ValueError, TypeError):
+            n_rows = 20
 
+        status, result = client.execute_log(log_type=clean_log_type, query=eff_filter, nlogs=n_rows)
         if status == 200:
-            sanitizer = ToxicXmlSanitizer()
-            return sanitizer.convert_string(result)
-        else:
-            return f"Log Query Failed: {result[:200]}"
-
-    except Exception as e:
-        logger.error(f"[Logs] Log query execution failed: {e}", exc_info=True)
-        return f"Log Query Logic Failed: {e}"
+            return ToxicXmlSanitizer().convert_string(result)
+        return f"Log Query Failed: {result[:200]}"
+    except Exception as exc:
+        logger.error(f"[Logs] Log query execution failed: {exc}", exc_info=True)
+        return f"Log Query Logic Failed: {exc}"
 
 
-def execute_report_query(report_type: str, target_device: str = None) -> str:
-    """
-    Executes a report query using PanOSClient.
-
-    Args:
-        report_type (str): Report name to query.
-        target_device (str): Device name from fleet inventory. Uses default if not specified.
-    """
+def execute_report_query(report_type: str, target_device: Optional[str] = None) -> str:
+    """Execute a predefined PAN-OS report query via XML-API."""
     client = _get_pool().get_client(target_device)
 
     try:
         status, result = client.execute_report(report_type)
-
         if status == 200:
-            sanitizer = ToxicXmlSanitizer()
-            return sanitizer.convert_string(result)
-        else:
-            return f"Report Query Failed: {result[:200]}"
-
-    except Exception as e:
-        return f"Report Query Logic Failed: {e}"
+            return ToxicXmlSanitizer().convert_string(result)
+        return f"Report Query Failed: {result[:200]}"
+    except Exception as exc:
+        return f"Report Query Logic Failed: {exc}"
 
 
-def execute_report_discovery(target_device: str = None) -> str:
-    """
-    Since PAN-OS XML API has no native 'list reports' function,
-    we brute-force check common names to simulate discovery.
+def execute_report_discovery(target_device: Optional[str] = None) -> str:
+    """Verify predefined report availability via a single probe plus custom report XPath lookup."""
+    standard_reports = (
+        "top-applications",
+        "top-application-categories",
+        "top-users",
+        "top-attackers",
+        "top-threats",
+        "bandwidth-trend",
+        "risk-trend",
+        "botnet",
+        "spyware-infected-hosts",
+    )
 
-    Args:
-        target_device (str): Device name from fleet inventory. Uses default if not specified.
-    """
-    candidates = [
-        "top-applications", "top-application-categories", "top-apps",
-        "top-users", "top-attackers", "top-threats",
-        "bandwidth-trend", "risk-trend", "botnet", "spyware-infected-hosts"
-    ]
-
-    valid_reports = []
     client = _get_pool().get_client(target_device)
     log_output = ["--- PREDEFINED REPORT DISCOVERY ---"]
 
-    for report in candidates:
-        try:
-            status, result = client.execute_report(report)
-            res_str = result or ""
+    try:
+        status, result = client.execute_report("top-applications")
+    except Exception as exc:
+        return f"Discovery Failed: Predefined report probe failed ({str(exc)[:120]})."
 
-            if "Illegal value" in res_str or "Invalid" in res_str:
-                pass
-            else:
-                valid_reports.append(report)
-                log_output.append(f"[+] FOUND: {report}")
-        except Exception as e:
-            log_output.append(f"[!] ERROR: {report} -> {str(e)[:50]}")
+    res_str = result or ""
+    if (
+        status != 200
+        or not res_str.strip()
+        or "Illegal value" in res_str
+        or "Invalid" in res_str
+        or re.search(r'status=[\'"]error[\'"]', res_str[:200], re.IGNORECASE)
+    ):
+        return "Discovery Failed: Predefined report engine unavailable or disabled on this appliance."
 
-    if not valid_reports:
-        return "Discovery Failed: No predefined reports returned valid responses."
+    for report in standard_reports:
+        log_output.append(f"[+] FOUND: {report}")
+
+    try:
+        st_cust, cust_xml = client.execute_get("/config/devices/entry/vsys/entry/reports", timeout=10)
+        if st_cust == 200 and cust_xml:
+            c_root = ET.fromstring(cust_xml)
+            for entry in c_root.findall(".//reports/entry"):
+                cname = (entry.get("name") or "").strip()
+                if cname:
+                    log_output.append(f"[+] FOUND (custom): {cname}")
+    except (ET.ParseError, OSError, RuntimeError, ValueError) as rep_err:
+        logger.debug(f"[Logs] Custom reports query skipped: {rep_err}")
 
     return "\n".join(log_output) + "\n\nUse: 'show report <name>' to retrieve."
 
 
-def execute_live_app_analytics(target_device: str = None, hitl_approved: bool = False) -> str:
+def execute_live_app_analytics(target_device: Optional[str] = None) -> str:
     """
-    Analyzes live sessions to generate a 'Top Applications' report
-    by counting active sessions in the session table.
-    Bypasses the Report Engine (which is disabled on VM-50), while enforcing
-    a 2,000-session ceiling on live appliances unless `hitl_approved=True`.
-
-    Args:
-        target_device (str): Device name from fleet inventory. Uses default if not specified.
-        hitl_approved (bool): Operator override permitting dump when active sessions > 2,000.
+    Aggregate active sessions by App-ID (`show session all`).
+    Probes `show session info` first and requires terminal HITL confirmation above 2,000 sessions.
     """
     client = _get_pool().get_client(target_device)
 
-    if not hitl_approved:
-        from core.panos.client import PanOSClient
-        if isinstance(client, PanOSClient):
-            try:
-                st_info, info_xml = client.execute_op("show session info")
-                if st_info == 200 and info_xml:
-                    info_root = ET.fromstring(info_xml)
-                    num_el = info_root.find(".//num-active")
-                    if num_el is not None and num_el.text and num_el.text.strip().isdigit():
-                        active_cnt = int(num_el.text.strip())
-                        if active_cnt > 2000:
-                            return (
-                                f"SAFETY INTERCEPTOR: Active session count is {active_cnt} (>2,000 limit). "
-                                "Unbounded 'show session analytics' blocked to protect mgmtsrvr CPU; "
-                                "use 'app_stats' ('show running application-cache statistics') or filtered log queries instead."
-                            )
-            except Exception:
-                pass
+    active_cnt = -1
+    try:
+        st_info, info_xml = client.execute_op("show session info")
+        if st_info == 200 and info_xml:
+            info_root = ET.fromstring(info_xml)
+            num_el = info_root.find(".//num-active")
+            if num_el is not None and num_el.text and num_el.text.strip().isdigit():
+                active_cnt = int(num_el.text.strip())
+    except (ET.ParseError, OSError, RuntimeError, ValueError) as si_err:
+        logger.debug(f"[Logs] Session count probe failed: {si_err}")
 
-    cmd = "<show><session><all></all></session></show>"
+    if active_cnt < 0 or active_cnt > 2000:
+        if not confirm_unbounded_session_dump("show session analytics", active_cnt, target_device):
+            count_note = f"{active_cnt} (>2,000 limit)" if active_cnt > 2000 else "unknown count"
+            return (
+                f"HITL DENIED: Active session count is {count_note} and operator rejected unbounded dump. "
+                "Use 'app_stats' or filtered log queries instead."
+            )
 
     try:
-        status, result = client.execute_op(cmd)
-
+        status, result = client.execute_op("<show><session><all></all></session></show>")
         if status != 200:
             return f"Live Analytics Failed: HTTP {status}"
-
         if not result or not result.strip():
             return "Live Analytics Failed: Empty response received from device."
 
         root = ET.fromstring(result)
-
-        # Check for error status envelope inside XML root (M2)
         if root.attrib.get("status") == "error":
             line_node = root.find(".//line")
             msg_node = root.find(".//msg") if line_node is None else None
-            if line_node is not None and line_node.text:
-                err_text = line_node.text.strip()
-            elif msg_node is not None and msg_node.text:
-                err_text = msg_node.text.strip()
-            else:
-                err_text = "Unknown firewall error"
+            err_text = (
+                line_node.text.strip()
+                if line_node is not None and line_node.text
+                else (msg_node.text.strip() if msg_node is not None and msg_node.text else "Unknown firewall error")
+            )
             return f"Live Analytics Failed: {err_text}"
 
-        apps = []
-        for entry in root.findall(".//entry"):
-            app_node = entry.find("application")
-            if app_node is not None and app_node.text:
-                apps.append(app_node.text.strip())
+        apps = [
+            entry.find("application").text.strip()
+            for entry in root.findall(".//entry")
+            if entry.find("application") is not None and entry.find("application").text
+        ]
 
         if not apps:
-            return "No active applications found in session table (0 sessions)."
+            ha_note = ""
+            try:
+                st_ha, ha_xml = client.execute_op("<show><high-availability><state/></high-availability></show>")
+                if st_ha == 200 and ha_xml:
+                    ha_root = ET.fromstring(ha_xml)
+                    ha_en = (ha_root.findtext(".//enabled") or "").strip().lower()
+                    ha_st = (ha_root.findtext(".//local-info/state") or ha_root.findtext(".//state") or "").strip().lower()
+                    if ha_en == "yes" and "passive" in ha_st:
+                        ha_note = (
+                            " [HA_NOTE: Appliance is HA PASSIVE — active dataplane sessions and live traffic "
+                            "counters reside on the ACTIVE peer.]"
+                        )
+            except (ET.ParseError, OSError, RuntimeError, ValueError) as ha_err:
+                logger.debug(f"[Logs] HA state check skipped: {ha_err}")
+            return f"No active applications found in session table (0 sessions).{ha_note}"
 
         counts = Counter(apps).most_common(20)
-
-        output = ["--- LIVE TOP APPLICATIONS (Active Sessions) ---"]
-        output.append(f"Total Sessions Analyzed: {len(apps)}")
-        output.append(f"{'APPLICATION':<25} {'SESSIONS':<10}")
-        output.append("-" * 35)
-
+        output = [
+            "--- LIVE TOP APPLICATIONS (Active Sessions) ---",
+            f"Total Sessions Analyzed: {len(apps)}",
+            f"{'APPLICATION':<25} {'SESSIONS':<10}",
+            "-" * 35,
+        ]
         for app, count in counts:
             output.append(f"{app:<25} {count:<10}")
-
         return "\n".join(output)
 
-    except (ET.ParseError, Exception) as e:
-        logger.error(f"[Logs] Live app analytics failed: {e}", exc_info=True)
-        return f"Live Analytics Failed: {e}"
+    except Exception as exc:
+        logger.error(f"[Logs] Live app analytics failed: {exc}", exc_info=True)
+        return f"Live Analytics Failed: {exc}"

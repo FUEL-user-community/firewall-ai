@@ -1,0 +1,330 @@
+"""
+Stateless PAN-OS CLI, VT100, Markdown-to-ANSI, and SSH Capture Parsers.
+"""
+
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+# Keep stdout on the primary screen buffer so terminal mouse copy-paste stays intact.
+C_RESET = "\033[0m"
+C_DIM = "\033[2m"
+C_BOLD = "\033[1m"
+C_GREEN = "\033[32m"
+C_CYAN = "\033[36m"
+C_YELLOW = "\033[33m"
+C_RED = "\033[31m"
+
+_SSH_SECRET_LINE_RE = re.compile(
+    r"(?:(?:phash|pre-shared-key|private-key|passphrase|bind-password|password|secret)\s*[:=]\s*\S+"
+    r"|<(?P<t>phash|password|pre-shared-key|secret|passphrase|private-key|bind-password)>"
+    r"|\b(?:set|password)\s+\S*\s*password\b"
+    r"|\bLUFRPT[A-Za-z0-9+/=]{16,}"
+    r"|\bAIza[0-9A-Za-z_\-]{35}\b"
+    r"|-----BEGIN [A-Z0-9_ -]*PRIVATE KEY-----"
+    r"|-----END [A-Z0-9_ -]*PRIVATE KEY-----)",
+    re.IGNORECASE,
+)
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9_ -]*PRIVATE KEY-----", re.IGNORECASE)
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9_ -]*PRIVATE KEY-----", re.IGNORECASE)
+_B64_KEY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]{20,}$")
+_B64_SHORT_TAIL_RE = re.compile(r"^[A-Za-z0-9+/]{4,}={0,2}$")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
+_VT100_TOKEN_RE = re.compile(r"\x1b\][^\x07]*\x07|\x1b\[([0-9;?]*)([a-zA-Z])")
+
+_PANOS_PROMPT_PREFIX_RE = r"(?:[A-Za-z0-9_.+-]+\\)?[A-Za-z0-9_.+-]+@[A-Za-z0-9_.-]+(?:\([^)]+\))*"
+_PANOS_PROMPT_LINE_RE = re.compile(rf"^\s*{_PANOS_PROMPT_PREFIX_RE}([>#])(.*)$")
+_PANOS_PROMPT_TAIL_RE = re.compile(rf"{_PANOS_PROMPT_PREFIX_RE}([>#])\s*$")
+
+
+def strip_ansi(text: str) -> str:
+    """Strip ANSI CSI/OSC escape sequences from terminal output."""
+    return _ANSI_ESCAPE_RE.sub("", text or "")
+
+
+def fold_vt100_line_edits(raw_text: str) -> str:
+    """Replay VT100 backspaces, carriage returns, and line erases so `tail_buf` matches visible text."""
+    if not raw_text:
+        return ""
+    normalized = raw_text.replace("\r\n", "\n")
+    folded_lines: List[str] = []
+    for raw_line in normalized.split("\n"):
+        buf: List[str] = []
+        pos = 0
+        idx = 0
+        n_len = len(raw_line)
+        while idx < n_len:
+            ch = raw_line[idx]
+            if ch == "\x1b":
+                m = _VT100_TOKEN_RE.match(raw_line, idx)
+                if m:
+                    params, code = m.group(1), m.group(2)
+                    if code == "K":
+                        if params == "2":
+                            buf.clear()
+                            pos = 0
+                        elif params in ("", "0"):
+                            del buf[pos:]
+                    elif code == "D":
+                        step = int(params) if params and params.isdigit() else 1
+                        pos = max(0, pos - step)
+                    elif code == "C":
+                        step = int(params) if params and params.isdigit() else 1
+                        pos = min(len(buf), pos + step)
+                    elif code == "P":
+                        cnt = int(params) if params and params.isdigit() else 1
+                        del buf[pos : pos + cnt]
+                    idx = m.end()
+                    continue
+                idx += 1
+                continue
+            if ch == "\r":
+                pos = 0
+            elif ch in ("\x08", "\x7f"):
+                if pos > 0:
+                    pos -= 1
+                    del buf[pos : pos + 1]
+            elif ch >= " " or ch == "\t":
+                if pos < len(buf):
+                    buf[pos] = ch
+                else:
+                    buf.append(ch)
+                pos += 1
+            idx += 1
+        folded_lines.append("".join(buf))
+    return "\n".join(folded_lines)
+
+
+def _redact_pem_lines(lines: List[str]) -> List[str]:
+    """Redact complete and truncated PEM private-key blocks before line-by-line scrubbing."""
+    out = list(lines)
+    n = len(out)
+    i = 0
+    while i < n:
+        if _PEM_BEGIN_RE.search(out[i]):
+            out[i] = "[REDACTED_PRIVATE_KEY]"
+            j = i + 1
+            while j < n:
+                s = out[j].strip()
+                if _PEM_END_RE.search(out[j]):
+                    out[j] = "[REDACTED_PRIVATE_KEY]"
+                    j += 1
+                    break
+                if _B64_KEY_LINE_RE.match(s) or (
+                    _B64_SHORT_TAIL_RE.match(s) and j + 1 < n and _PEM_END_RE.search(out[j + 1])
+                ):
+                    out[j] = "[REDACTED_PRIVATE_KEY]"
+                    j += 1
+                    continue
+                break
+            i = j
+            continue
+
+        if _PEM_END_RE.search(out[i]):
+            out[i] = "[REDACTED_PRIVATE_KEY]"
+            j = i - 1
+            while j >= 0:
+                s = out[j].strip()
+                if out[j] == "[REDACTED_PRIVATE_KEY]":
+                    break
+                if _B64_KEY_LINE_RE.match(s) or (j == i - 1 and _B64_SHORT_TAIL_RE.match(s)):
+                    out[j] = "[REDACTED_PRIVATE_KEY]"
+                    j -= 1
+                    continue
+                break
+        i += 1
+    return out
+
+
+def sanitize_ssh_capture(raw_pane_text: str) -> str:
+    """Drop credential-bearing lines and scrub secrets + injection tokens from SSH scrollback."""
+    from core.safety.scrubber import scrub, strip_prompt_injection_markers
+
+    if not raw_pane_text:
+        return ""
+    raw_lines = strip_ansi(raw_pane_text).replace("\r", "").splitlines()
+    pem_scrubbed = _redact_pem_lines(raw_lines)
+    kept = [
+        line if line == "[REDACTED_PRIVATE_KEY]" else ("[REDACTED_CREDENTIAL_LINE]" if _SSH_SECRET_LINE_RE.search(line) else line)
+        for line in pem_scrubbed
+    ]
+    return strip_prompt_injection_markers(scrub("\n".join(kept))).strip()
+
+
+def detect_panos_prompt_mode(pane_tail: str) -> Optional[str]:
+    """Return `'config'` at `user@host#`, `'op'` at `user@host>`, or None."""
+    clean = strip_ansi(fold_vt100_line_edits(pane_tail))
+    non_empty = [ln.rstrip() for ln in clean.splitlines() if ln.strip()]
+    if not non_empty:
+        return None
+    last = non_empty[-1]
+    low = last.lower()
+    if "--more--" in low or "password:" in low:
+        return None
+    m_tail = _PANOS_PROMPT_TAIL_RE.search(last)
+    if not m_tail:
+        return None
+    return "config" if m_tail.group(1) == "#" else "op"
+
+
+def extract_echoed_command_after_prompt(line_buf: str) -> Tuple[Optional[str], str]:
+    """Parse active PAN-OS prompt line into `('config'|'op'|None, trimmed_command)`."""
+    clean = strip_ansi(fold_vt100_line_edits(line_buf)).split("\n")[-1]
+    m = _PANOS_PROMPT_LINE_RE.match(clean)
+    if not m:
+        return None, ""
+    mode = "config" if m.group(1) == "#" else "op"
+    return mode, m.group(2).strip()
+
+
+def extract_raw_after_prompt(line_buf: str) -> Tuple[Optional[str], str]:
+    """Like `extract_echoed_command_after_prompt`, preserving trailing whitespace after `+` or `|`."""
+    clean = strip_ansi(fold_vt100_line_edits(line_buf)).split("\n")[-1]
+    m = _PANOS_PROMPT_LINE_RE.match(clean)
+    if not m:
+        return None, ""
+    mode = "config" if m.group(1) == "#" else "op"
+    after = m.group(2)
+    if after.startswith(" "):
+        after = after[1:]
+    return mode, after
+
+
+def normalize_dual_neo_query(raw_query: str) -> str:
+    """Strip optional `@question` or `@ask` prefix from inline dual-plane queries."""
+    q = (raw_query or "").strip()
+    return re.sub(r"^(?:question|ask)\s+", "", q, flags=re.IGNORECASE).strip()
+
+
+def parse_dual_plane_split(raw_after_prompt: str, in_bytes: bytes) -> Optional[Dict[str, Any]]:
+    """Detect `<ssh_cmd> + @ <query>` (concurrent) or `<ssh_cmd> | @ <query>` (piped)."""
+    if not in_bytes:
+        return None
+
+    if in_bytes.startswith(b"@") and raw_after_prompt.strip():
+        if raw_after_prompt.count('"') % 2 == 0 and raw_after_prompt.count("'") % 2 == 0:
+            m = re.match(r"^(.*\S)(\s+)([+|])(\s*)$", raw_after_prompt)
+            if m:
+                ssh_cmd, ws_pre, op_char, ws_post = m.group(1), m.group(2), m.group(3), m.group(4)
+                return {
+                    "kind": "interactive",
+                    "ssh_cmd": ssh_cmd,
+                    "op": op_char,
+                    "erase_count": len(ws_pre) + 1 + len(ws_post),
+                    "prefill": in_bytes[1:].decode("utf-8", errors="replace").strip("\r\n"),
+                    "has_newline": in_bytes.endswith((b"\r", b"\n")),
+                }
+
+    if not raw_after_prompt.strip() and len(in_bytes) > 4:
+        single = in_bytes.decode("utf-8", errors="replace").strip("\r\n")
+        if "\n" not in single and "\r" not in single:
+            m = re.match(r"^(.+?\S)\s+([+|])\s*@(.*)$", single)
+            if m and m.group(1).count('"') % 2 == 0 and m.group(1).count("'") % 2 == 0:
+                return {
+                    "kind": "pasted",
+                    "ssh_cmd": m.group(1).strip(),
+                    "op": m.group(2),
+                    "neo_query": normalize_dual_neo_query(m.group(3)),
+                    "has_newline": in_bytes.endswith((b"\r", b"\n")),
+                }
+
+    return None
+
+
+def build_hardened_ssh_argv(ssh_target: str, ssh_port: int = 22) -> List[str]:
+    """Build OpenSSH argv disabling agent/port forwarding and local command execution."""
+    argv = [
+        "ssh",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "PermitLocalCommand=no",
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]
+    if ssh_port and int(ssh_port) != 22:
+        argv.extend(["-p", str(int(ssh_port))])
+    argv.append(ssh_target)
+    return argv
+
+
+def extract_panos_test_match_tuple(cmd_text: str) -> Optional[Dict[str, str]]:
+    """Extract 5-tuple fields from `test security-policy-match` or `test nat-policy-match`."""
+    clean = (cmd_text or "").strip()
+    if not re.match(r"^(?:run\s+)?test\s+(?:security|nat)-policy-match\b", clean, re.IGNORECASE):
+        return None
+
+    def _extract_field(key: str) -> str:
+        m = re.search(rf'(?:^|\s){re.escape(key)}\s+(?:"([^"]+)"|\'([^\']+)\'|(\S+))', clean, re.IGNORECASE)
+        if not m:
+            return ""
+        return (m.group(1) or m.group(2) or m.group(3) or "").strip()
+
+    source = _extract_field("source")
+    destination = _extract_field("destination")
+    if not source or not destination:
+        return None
+    port = _extract_field("destination-port") or _extract_field("port") or "443"
+    protocol = _extract_field("protocol") or "6"
+    application = _extract_field("application")
+    return {
+        "source": source,
+        "destination": destination,
+        "port": port,
+        "protocol": protocol,
+        "application": application,
+    }
+
+
+def _extract_compact_self_trap(reasoning_list: List[Dict[str, Any]]) -> str:
+    """Pull a one-line reasoning summary from native thoughts or legacy `<REASONING>` blocks."""
+    for item in reasoning_list or []:
+        raw = str(item.get("raw_reasoning", ""))
+        m = re.search(r"SELF_TRAP\s*:\s*([^\n]+)", raw, re.IGNORECASE)
+        if m and m.group(1).strip():
+            return f"self_trap : {m.group(1).strip()[:120]}"
+        m_init = re.search(r"INITIATIVE\s*:\s*([^\n]+)", raw, re.IGNORECASE)
+        if m_init and m_init.group(1).strip():
+            return f"initiative: {m_init.group(1).strip()[:120]}"
+        for ln in raw.splitlines():
+            cleaned = ln.strip().lstrip("#*- ").rstrip("*").strip()
+            if cleaned:
+                return f"thought   : {cleaned[:120]}"
+    return ""
+
+
+def render_markdown_ansi(text: str) -> str:
+    """Render Markdown headings, inline code, bold text, and fenced blocks to ANSI terminal text."""
+    if not text:
+        return ""
+    norm = re.sub(r"\n{3,}", "\n\n", text.replace("\r\n", "\n")).strip()
+    lines_out: List[str] = []
+    in_fence = False
+    for raw_line in norm.split("\n"):
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            lang = stripped[3:].strip()
+            if not in_fence:
+                in_fence = True
+                hdr = f"── {lang} ──" if lang else "──────"
+                lines_out.append(f"{C_DIM}{hdr}{C_RESET}")
+            else:
+                in_fence = False
+                lines_out.append(f"{C_DIM}──────{C_RESET}")
+            continue
+        if in_fence:
+            lines_out.append(f"  {C_CYAN}{raw_line}{C_RESET}")
+            continue
+
+        heading_m = re.match(r"^(#{1,4})\s+(.*)$", raw_line)
+        if heading_m:
+            lines_out.append(f"{C_BOLD}{C_CYAN}{heading_m.group(2).strip()}{C_RESET}")
+            continue
+
+        fmt_line = re.sub(r"\*\*([^*\n]+)\*\*", rf"{C_BOLD}\1{C_RESET}", raw_line)
+        fmt_line = re.sub(r"`([^`\n]+)`", rf"{C_CYAN}\1{C_RESET}", fmt_line)
+        lines_out.append(fmt_line)
+    return "\n".join(lines_out)

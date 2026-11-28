@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neo-node"
+version = "1.0.0"
+description = "Read-only PAN-OS XML-API & OpenSSH diagnostic console powered by Gemini."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "google-genai>=1.0.0",
+    "pan-os-python>=1.11.0",
+    "python-dotenv>=1.0.0",
+    "PyYAML>=6.0.1",
+    "requests>=2.31.0",
+    "pydantic>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["ruff>=0.6.0", "pytest>=8.0.0"]
+
+[project.scripts]
+neo = "neo_cli:main"
+
+[tool.setuptools]
+py-modules = ["neo_cli"]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+namespaces = true
+include = ["core*", "config*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.yaml", "*.xml"]

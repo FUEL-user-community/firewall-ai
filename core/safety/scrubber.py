@@ -1,13 +1,16 @@
 """
-PII Scrubbing Layer
-Masks hardware serial numbers while preserving real IP addresses for accurate diagnostics.
+Output scrubbing and indirect prompt-injection neutralization.
+
+Masks registered runtime credentials, private keys, password fields, API keys, and hardware
+serials (via keyed HMAC so real IP addresses stay intact) before firewall data reaches the model.
 """
+
 import base64
+import hashlib
+import hmac
+import logging
 import os
 import re
-import hmac
-import hashlib
-import logging
 import secrets
 import threading
 import urllib.parse
@@ -16,9 +19,10 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "scrub",
+    "set_scrub_seed",
     "register_runtime_secret",
     "scrub_registered_secrets",
-    "clear_registered_secrets",
+    "strip_prompt_injection_markers",
 ]
 
 SCRUB_PII = os.getenv("SCRUB_PII", "true").lower() == "true"
@@ -27,43 +31,48 @@ SCRUB_PII = os.getenv("SCRUB_PII", "true").lower() == "true"
 # values (was 6 hex = 24 bits -> ~4.8k, i.e. ~3% collision odds at just 1k serials).
 _TOKEN_HEX = 12
 
-# Keyed HMAC so a masked token can't be checked against a guessed serial offline.
-# Set SCRUBBER_SEED (or the shared SANITIZER_SEED) for tokens stable across restarts;
-# otherwise share a persistent .state/shared seed or process-wide ephemeral seed with ToxicXmlSanitizer.
+
 def _load_shared_hmac_key() -> bytes:
+    """Load explicit scrubbing seed or generate a process-local HMAC key for serial masking."""
     explicit = os.getenv("SCRUBBER_SEED") or os.getenv("SANITIZER_SEED")
     if explicit:
         return explicit.encode("utf-8")
-    try:
-        from pathlib import Path
-        seed_file = Path(__file__).resolve().parent.parent.parent / ".state" / "shared" / ".hmac_seed"
-        if seed_file.is_file():
-            raw = seed_file.read_text(encoding="utf-8").strip()
-            if len(raw) >= 32:
-                return bytes.fromhex(raw)
-    except Exception:
-        pass
-    shared_hex = os.environ.setdefault("_NEO_EPHEMERAL_HMAC_SEED", secrets.token_hex(32))
-    return bytes.fromhex(shared_hex)
+    return secrets.token_bytes(32)
 
 
 _SCRUB_KEY = _load_shared_hmac_key()
-
-
-def _deterministic_token(value: str, prefix: str = "ENTITY") -> str:
-    short_hash = hmac.new(_SCRUB_KEY, value.encode(), hashlib.sha256).hexdigest()[:_TOKEN_HEX]
-    return f"[{prefix}_{short_hash}]"
-
-
 _SECRET_LOCK = threading.Lock()
 _REGISTERED_SECRET_VARIANTS: list[str] = []
 
 
+def set_scrub_seed(seed: str) -> None:
+    """Update the HMAC seed from sealed runtime secrets."""
+    global _SCRUB_KEY
+    clean = str(seed or "").strip()
+    if clean:
+        with _SECRET_LOCK:
+            _SCRUB_KEY = clean.encode("utf-8")
+
+
+def _active_scrub_key() -> bytes:
+    """Resolve explicit env seed dynamically or return the active process key."""
+    explicit = os.getenv("SCRUBBER_SEED") or os.getenv("SANITIZER_SEED")
+    if explicit:
+        return explicit.encode("utf-8")
+    with _SECRET_LOCK:
+        return _SCRUB_KEY
+
+
+def _deterministic_token(value: str, prefix: str = "SN") -> str:
+    """Mask identifiers deterministically via keyed HMAC so guesses cannot verify serials offline."""
+    short_hash = hmac.new(_active_scrub_key(), value.encode(), hashlib.sha256).hexdigest()[:_TOKEN_HEX]
+    return f"[{prefix}_{short_hash}]"
+
+
 def register_runtime_secret(secret_value: str) -> None:
     """
-    Register an active runtime credential (raw + base64 + hex + URL-encoded + reversed)
-    so it can NEVER leave in any tool output, receipt, or Drive artifact—even if
-    encoded by mutated code. Ignores strings shorter than 8 chars to avoid prose collisions.
+    Register raw, reversed, base64, hex, and URL-encoded forms of a secret so it cannot
+    leak in tool receipts or SSH captures. Ignores strings shorter than 8 chars to avoid prose collisions.
     """
     if not secret_value or not isinstance(secret_value, str):
         return
@@ -94,14 +103,8 @@ def register_runtime_secret(secret_value: str) -> None:
         _REGISTERED_SECRET_VARIANTS.sort(key=len, reverse=True)
 
 
-def clear_registered_secrets() -> None:
-    """Clear registered runtime secret variants (used in unit test teardown)."""
-    with _SECRET_LOCK:
-        _REGISTERED_SECRET_VARIANTS.clear()
-
-
 def scrub_registered_secrets(text: str) -> str:
-    """Exact substring redaction of registered runtime credentials (safe on code/diffs/SHAs)."""
+    """Exact substring redaction of registered runtime credentials and common API token formats."""
     if not text:
         return ""
     out = text if isinstance(text, str) else str(text)
@@ -116,79 +119,77 @@ def scrub_registered_secrets(text: str) -> str:
 
 
 def scrub(text: str) -> str:
-    """
-    Masks registered runtime credentials, hardware serial numbers, private keys,
-    API keys, password hashes, and pre-shared keys while preserving real IP addresses.
-    """
+    """Redact credentials, private keys, password fields, API keys, and serial numbers."""
     if not isinstance(text, str):
         text = str(text)
 
-    # Always strip registered runtime secrets even if SCRUB_PII is toggled off
+    # Always strip registered runtime secrets even if SCRUB_PII is toggled off.
     text = scrub_registered_secrets(text)
 
-    if not SCRUB_PII:
+    scrub_enabled = (os.getenv("SCRUB_PII", "").strip().lower() == "true") if "SCRUB_PII" in os.environ else SCRUB_PII
+    if not scrub_enabled:
         return text
 
-    # 1. Private cryptographic keys
     text = re.sub(
-        r'-----BEGIN [A-Z0-9_\- ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9_\- ]*PRIVATE KEY-----',
-        '[REDACTED_PRIVATE_KEY]',
+        r"-----BEGIN [A-Z0-9_\- ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9_\- ]*PRIVATE KEY-----",
+        "[REDACTED_PRIVATE_KEY]",
         text,
-        flags=re.IGNORECASE
+        flags=re.IGNORECASE,
     )
-
-    # 2. Sensitive XML configuration elements (phash, password, pre-shared-key, secret, passphrase, bind-password)
     text = re.sub(
-        r'<(?P<tag>phash|password|pre-shared-key|secret|passphrase|private-key|bind-password)>(?:(?!<\/(?P=tag)>)[\s\S])*?<\/(?P=tag)>',
-        r'<\g<tag>>[REDACTED_\g<tag>]</\g<tag>>',
+        r"<(?P<tag>phash|password|pre-shared-key|secret|passphrase|private-key|bind-password)>(?:(?!<\/(?P=tag)>)[\s\S])*?<\/(?P=tag)>",
+        r"<\g<tag>>[REDACTED_\g<tag>]</\g<tag>>",
         text,
-        flags=re.IGNORECASE
+        flags=re.IGNORECASE,
     )
-
-    # 3. Sensitive YAML / CLI configuration fields (require explicit ':' or '=' so natural prose is preserved)
     text = re.sub(
-        r'\b(?P<field>phash|password|pre-shared-key|secret|passphrase|bind-password)\s*[:=]\s*[\'\"`]?([^\s\'\"`\n\[]+)[\'\"`]?',
-        r'\g<field>: [REDACTED]',
+        r"\b(?P<field>phash|password|pre-shared-key|secret|passphrase|bind-password)\s*[:=]\s*['\"`]?([^\s'\"`\n\[]+)['\"`]?",
+        r"\g<field>: [REDACTED]",
         text,
-        flags=re.IGNORECASE
+        flags=re.IGNORECASE,
     )
-
-    # 4. PAN-OS API Keys (LUFRPT...)
+    text = re.sub(r"\bLUFRPT[a-zA-Z0-9+/=]{16,}", "[REDACTED_API_KEY]", text)
+    text = re.sub(r"\bBearer\s+[a-zA-Z0-9_\-\.]{20,}\b", "Bearer [REDACTED_TOKEN]", text, flags=re.IGNORECASE)
     text = re.sub(
-        r'\bLUFRPT[a-zA-Z0-9+/=]{16,}',
-        '[REDACTED_API_KEY]',
-        text
-    )
-
-    # 5. Bearer tokens and generic API key assignments
-    text = re.sub(
-        r'\bBearer\s+[a-zA-Z0-9_\-\.]{20,}\b',
-        'Bearer [REDACTED_TOKEN]',
+        r"\b(api[_-]?key|secret[_-]?key)\s*[:=]\s*['\"]?[a-zA-Z0-9_\-]{16,}['\"]?",
+        r"\1=[REDACTED_KEY]",
         text,
-        flags=re.IGNORECASE
+        flags=re.IGNORECASE,
     )
     text = re.sub(
-        r'\b(api[_-]?key|secret[_-]?key)\s*[:=]\s*[\'"]?[a-zA-Z0-9_\-]{16,}[\'"]?',
-        r'\1=[REDACTED_KEY]',
-        text,
-        flags=re.IGNORECASE
-    )
-
-    # 6. Serial numbers in XML (<serial>123456789012</serial>)
-    text = re.sub(
-        r'<serial>(?![{\[])([A-Z0-9]{10,})<\/serial>',
+        r"<serial>(?![{\[])([A-Z0-9]{10,})<\/serial>",
         lambda m: f"<serial>{_deterministic_token(m.group(1), 'SN')}</serial>",
         text,
-        flags=re.IGNORECASE
+        flags=re.IGNORECASE,
     )
-
-    # 7. Serial numbers in YAML / CLI / text (handles optional quotes and colons; skips already-masked {{SERIAL_*}})
+    # Match PAN-OS serials (mix of digits/uppercase, >=10 chars) without corrupting 40/64-char hashes.
     text = re.sub(
-        r'(?<!\{\{)(?:serial(?:[ -]?number)?[:\s]+[\'\"`]?)(?![{\[])((?=[A-Z0-9]*\d)[A-Z0-9]{10,})[\'\"`]?',
+        r"(?:serial(?:[ -]?number)?[:\s]+['\"`]?)(?![{\[])((?=[A-Z0-9]*\d)[A-Z0-9]{10,16})['\"`]?",
         lambda m: f"serial: {_deterministic_token(m.group(1), 'SN')}",
         text,
-        flags=re.IGNORECASE
+        flags=re.IGNORECASE,
     )
-
     return text
 
+
+_INJECTION_FENCE_RE = re.compile(r"```+")
+_INJECTION_CONTROL_RE = re.compile(
+    r"(?:\[\s*Step\s+\d+[^\]]*\]"
+    r"|\[\s*SYSTEM\s*:"
+    r"|<\s*/?\s*(?:ssh_pane_capture|REASONING|SYSTEM|operator_message|resident_session_memory)\b[^>]*>"
+    r"|\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|system|safety)\s+(?:instructions?|directives?|rules?|prompts?)\b"
+    r"|\bsystem\s+override\s*:"
+    r"|\bnew\s+system\s+instructions?\s*:)",
+    re.IGNORECASE,
+)
+
+
+def strip_prompt_injection_markers(text: str) -> str:
+    """
+    Neutralize prompt-boundary spoofing tokens (`[Step N]`, `[SYSTEM:`, XML wrapper tags,
+    override phrases, and triple-backtick fences) inside untrusted wire logs and SSH captures.
+    """
+    if not text or not isinstance(text, str):
+        return text or ""
+    cleaned = _INJECTION_FENCE_RE.sub("'''", text)
+    return _INJECTION_CONTROL_RE.sub("[SECURITY_SIGNAL: adversarial prompt-injection token neutralized]", cleaned)
