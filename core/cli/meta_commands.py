@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -82,7 +83,7 @@ def _render_turn_output(result: Dict[str, Any]) -> None:
             tname = rec.get("tool", "unknown")
             dur = float(rec.get("duration_ms") or 0.0)
             status = str(rec.get("status") or "ok").lower()
-            s_col = C_GREEN if status == "success" else (C_YELLOW if status == "blocked" else C_RED)
+            s_col = C_GREEN if status == "success" else (C_YELLOW if status in ("blocked", "partial") else C_RED)
             s_lbl = "ok" if status == "success" else status
             pad = "." * max(2, 38 - len(tname))
             buf_lines.append(
@@ -107,6 +108,7 @@ def _print_help(symbiotic: bool = False) -> None:
     print(
         f"\n{C_BOLD}NEO commands ({'SSH wrapper' if symbiotic else 'standalone'}):{C_RESET}\n"
         f"{extra}"
+        f"  {C_CYAN}{pfx}profile{C_RESET}               Capture lean device profile (EoL, HA, Panorama, diffs, licenses)\n"
         f"  {C_CYAN}{pfx}walk <s> <d> [p] [pr]{C_RESET} Run local 6-stage SP3 packet walk ($0.00)\n"
         f"  {C_CYAN}{pfx}macro [name|list]{C_RESET}     Run a read-only bundle from config/commands.yaml\n"
         f"  {C_CYAN}{pfx}diff{C_RESET}                  Show pending candidate config changes & diff\n"
@@ -117,6 +119,7 @@ def _print_help(symbiotic: bool = False) -> None:
         f"  {C_CYAN}{pfx}mem{C_RESET}                   Show rolling session memory (last 10 turns)\n"
         f"  {C_CYAN}{pfx}reset{C_RESET}                 Clear rolling session memory\n"
         f"  {C_CYAN}{pfx}help{C_RESET}                  Show this help message\n"
+        f"  {C_DIM}Effort modifiers:{C_RESET} {C_CYAN}{pfx}deep <question>{C_RESET} (xhigh)  {C_DIM}|{C_RESET}  {C_CYAN}{pfx}quick <question>{C_RESET} (low)\n"
     )
 
 
@@ -149,19 +152,34 @@ def _brain_turn_signal_guard(silent_flag: Optional[List[bool]] = None):
         sys.stdout.flush()
 
 
+def parse_effort_prefix(query: str) -> tuple[str, str]:
+    """Parse optional leading `deep <query>` / `quick <query>` effort modifier."""
+    raw = (query or "").strip()
+    m = re.match(r"^(deep|quick)\s+(.+)$", raw, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return m.group(1).lower(), m.group(2).strip()
+    return "default", raw
+
+
 def _execute_brain_turn(
     brain,
     query: str,
     target_device: Optional[str],
     ssh_context: str = "",
+    target_mode: str = "default",
 ) -> Dict[str, Any]:
     """Run one `CoreBrain.investigate()` turn with `SIGINT` cancellation and render output."""
+    eff_mode = target_mode
+    eff_query = query
+    if eff_mode == "default":
+        eff_mode, eff_query = parse_effort_prefix(query)
+
     with _brain_turn_signal_guard() as (abort_event, _on_status, _):
         res = brain.investigate(
-            query,
+            eff_query,
             status_callback=_on_status,
             target_device=target_device,
-            target_mode="default",
+            target_mode=eff_mode,
             abort_event=abort_event,
             return_details=True,
             ssh_context=ssh_context,
@@ -172,6 +190,13 @@ def _execute_brain_turn(
         return res
     print(f"{C_GREEN}{C_BOLD}neo >{C_RESET} {res}\n")
     return {"verdict": str(res), "receipts": [], "reasoning": [], "trace_id": ""}
+
+
+def _handle_profile(target_device: Optional[str]) -> None:
+    from core.panos.posture import get_device_profile
+
+    out = get_device_profile(include_licenses=True, refresh=True, target_device=target_device)
+    _emit_or_page(f"{C_BOLD}── DEVICE PROFILE ──{C_RESET}\n{out}\n")
 
 
 def _handle_walk(parts: List[str], target_device: Optional[str]) -> None:
@@ -347,6 +372,9 @@ def _dispatch_shared_meta_command(
             f"({rec.get('status')}, {rec.get('duration_ms')}ms) ──{C_RESET}\n"
             f"Args: {rec.get('args')}\n\n{rec.get('raw_output', '')}\n"
         )
+        return True
+    if head == "profile":
+        _handle_profile(target_device=target_device)
         return True
     if head == "walk":
         _handle_walk(parts, target_device=target_device)

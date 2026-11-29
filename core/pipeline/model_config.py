@@ -5,25 +5,47 @@ Gemini model configuration, mode classification, and thinking-level policy.
 import os
 import re
 from types import SimpleNamespace
+from typing import Optional
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-pro-preview").strip()
 _VALID_MODEL_ID_RE = re.compile(r"^(?:models/)?[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?$")
 
-THINKING_LEVEL_INVESTIGATE = "high"
-THINKING_LEVEL_DIAGNOSTIC = "medium"
-MAX_TURNS = 14
+VALID_THINKING_LEVELS = frozenset({"low", "medium", "high", "xhigh"})
+THINKING_LEVEL_DEFAULT_GEN4 = "high"
+THINKING_LEVEL_DEFAULT_LEGACY = "medium"
+MAX_TURNS = 30
+DEFAULT_MAX_STEPS = 40
 
-_INVESTIGATION_WORDS = (
-    r"drop", r"dropped", r"block", r"blocked", r"deny", r"denied", r"reject", r"rejected",
-    r"down", r"fail", r"failing", r"failed", r"unreachable", r"timeout", r"reset",
-    r"asymmetric", r"slow", r"intermittent", r"latency", r"loop", r"flap", r"flapping",
-    r"packet", r"walk", r"trace", r"route\s+to", r"fib",
-    r"pbf", r"nat\s+match", r"policy\s+match", r"root\s+cause",
-    r"threat", r"audit", r"compromise", r"exploit", r"anomaly", r"investigate",
-)
-_INVESTIGATION_PATTERN = re.compile(r"\b(?:" + "|".join(_INVESTIGATION_WORDS) + r")\b", re.IGNORECASE)
-_DIRECTIONAL_PATTERN = re.compile(r"\b(?:to|reach|dest|destination|from|blocked)\b", re.IGNORECASE)
-_IP_PATTERN = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+def _read_clamped_int_env(name: str, default: int, low: int, high: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(low, min(high, int(raw)))
+    except ValueError:
+        return default
+
+
+def get_max_turns() -> int:
+    """Resolve emergency turn cap from `NEO_MAX_TURNS` (clamped to `[5, 60]`), defaulting to `30`."""
+    return _read_clamped_int_env("NEO_MAX_TURNS", MAX_TURNS, 5, 60)
+
+
+def get_max_steps() -> int:
+    """Resolve emergency tool-step cap from `NEO_MAX_STEPS` (clamped to `[10, 100]`), defaulting to `40`."""
+    return _read_clamped_int_env("NEO_MAX_STEPS", DEFAULT_MAX_STEPS, 10, 100)
+
+_EXPLICIT_MODES = frozenset({
+    "low",
+    "quick",
+    "medium",
+    "high",
+    "xhigh",
+    "deep",
+    "diagnostic",
+    "investigate",
+})
 
 
 def validate_model_id(model_id: str) -> tuple[bool, str]:
@@ -45,24 +67,40 @@ def get_gemini_model() -> str:
 
 def classify_mode(query: str, target_mode: str = "default") -> str:
     """
-    Classify query depth as `'investigate'` or `'diagnostic'`.
-    Explicit `'diagnostic'` or `'investigate'` overrides heuristic escalation.
+    Resolve explicit effort/mode override (`low`/`quick`/`medium`/`high`/`xhigh`/`deep`/`diagnostic`/`investigate`).
+    Returns `'default'` when unspecified so queries are never downgraded by keyword regex heuristics.
     """
     explicit = (target_mode or "default").strip().lower()
-    if explicit in ("diagnostic", "investigate"):
+    if explicit in _EXPLICIT_MODES:
         return explicit
-    if not query or not isinstance(query, str):
-        return "diagnostic"
-    if _INVESTIGATION_PATTERN.search(query):
-        return "investigate"
-    if _IP_PATTERN.search(query) and _DIRECTIONAL_PATTERN.search(query):
-        return "investigate"
-    return "diagnostic"
+    return "default"
 
 
-def get_thinking_level(mode: str) -> str:
-    """Map mode string to Gemini thinking level (`'high'` or `'medium'`)."""
-    return THINKING_LEVEL_INVESTIGATE if mode == "investigate" else THINKING_LEVEL_DIAGNOSTIC
+def get_thinking_level(mode: str = "default", model_name: Optional[str] = None) -> str:
+    """
+    Map explicit mode or `GEMINI_THINKING_LEVEL` to Gemini thinking effort.
+    Gemini 4 models default to `'high'`; earlier models default to `'medium'` and clamp `'xhigh'` to `'high'`.
+    """
+    active_model = (model_name or get_gemini_model()).lower()
+    is_gen4 = "gemini-4" in active_model
+    norm_mode = (mode or "default").strip().lower()
+
+    if norm_mode in ("deep", "xhigh"):
+        return "xhigh" if is_gen4 else "high"
+    if norm_mode in ("quick", "low"):
+        return "low"
+    if norm_mode in ("medium", "diagnostic"):
+        return "medium"
+    if norm_mode in ("high", "investigate"):
+        return "high"
+
+    env_level = os.getenv("GEMINI_THINKING_LEVEL", "").strip().lower()
+    if env_level in VALID_THINKING_LEVELS:
+        if env_level == "xhigh" and not is_gen4:
+            return "high"
+        return env_level
+
+    return THINKING_LEVEL_DEFAULT_GEN4 if is_gen4 else THINKING_LEVEL_DEFAULT_LEGACY
 
 
 def get_generation_config(target_mode: str = "default") -> SimpleNamespace:

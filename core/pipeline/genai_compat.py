@@ -71,7 +71,7 @@ class _GenaiV2CompatChat:
         tools: List[Callable],
         system_instruction: str,
         safety_settings: Any,
-        thinking_level: str = "MEDIUM",
+        thinking_level: str = "HIGH",
         timeout_ms: Optional[int] = None,
         temperature: Optional[float] = None,
     ):
@@ -81,7 +81,8 @@ class _GenaiV2CompatChat:
         self._tools = list(tools or [])
         self._system_instruction = system_instruction
         self._safety = self._convert_safety(safety_settings)
-        self._thinking_level = (thinking_level or "MEDIUM").strip().upper()
+        norm_level = (thinking_level or "HIGH").strip().upper()
+        self._thinking_level = norm_level if norm_level in ("LOW", "MEDIUM", "HIGH", "XHIGH") else "HIGH"
         self._timeout_ms = timeout_ms
         self._temperature = temperature
         self.history: List[Any] = []
@@ -109,14 +110,14 @@ class _GenaiV2CompatChat:
             kw["temperature"] = float(self._temperature)
         if self._timeout_ms is not None and hasattr(self._types, "HttpOptions"):
             kw["http_options"] = self._types.HttpOptions(timeout=int(self._timeout_ms))
-        if not disable_tools and self._tools:
+        if self._tools:
             kw["tools"] = self._tools
+            if disable_tools:
+                kw["tool_config"] = self._types.ToolConfig(
+                    function_calling_config=self._types.FunctionCallingConfig(mode="NONE")
+                )
         if self._safety:
             kw["safety_settings"] = self._safety
-        if disable_tools:
-            kw["tool_config"] = self._types.ToolConfig(
-                function_calling_config=self._types.FunctionCallingConfig(mode="NONE")
-            )
         if any(tag in self._model_name.lower() for tag in ("gemini-3", "gemini-4")):
             kw["thinking_config"] = self._types.ThinkingConfig(
                 include_thoughts=True,
@@ -176,7 +177,7 @@ class _GenaiV2CompatModel:
 
     def start_chat(
         self,
-        thinking_level: str = "MEDIUM",
+        thinking_level: str = "HIGH",
         timeout_ms: Optional[int] = None,
         temperature: Optional[float] = None,
     ) -> _GenaiV2CompatChat:

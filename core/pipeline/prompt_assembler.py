@@ -15,7 +15,7 @@ import yaml
 logger = logging.getLogger(__name__)
 
 _PROMPTS_PATH = Path(__file__).resolve().parent.parent.parent / "config" / "prompts.yaml"
-_EXPECTED_PROMPTS_SHA = "76cbe84f410482dc4256b134a6aeb02d87e1c8c4fbd1aa302519c301853dc2a2"
+_EXPECTED_PROMPTS_SHA = "1f8215a394fa65edfd48a8e74fb141dd6e357b27c51d2a23b54c45ed5601778d"
 
 PROMPT_ASSEMBLY_ORDER = (
     "voice_and_workflow",
@@ -30,6 +30,22 @@ CIRCUIT_BREAKER_REFLECTION_PROMPT = (
     "2) WHY_STALLED: One sentence on why you were repeating actions. "
     "3) RECOMMENDATION: What the human should investigate manually.]"
 )
+
+EMERGENCY_WRAPUP_DIRECTIVE = (
+    "\n\n[SYSTEM: Tool execution is complete for this turn. "
+    "Synthesize your final answer now from the verified receipts already gathered.]"
+)
+
+
+def build_circuit_breaker_reflection_prompt(reason: str) -> str:
+    """Format safety-governor halt reflection prompt with the actual halt reason."""
+    return (
+        f"[SYSTEM: SAFETY GOVERNOR HALTED EXECUTION ({reason}). "
+        "Do NOT call any further tools. Produce a PARTIAL REPORT: "
+        "1) WHAT_TRIED: List key verified findings from SUCCESS steps. "
+        "2) WHY_HALTED: One sentence on why execution stopped. "
+        "3) RECOMMENDATION: What the human should investigate manually.]"
+    )
 
 
 def verify_prompt_integrity(path: Optional[Path] = None) -> None:
@@ -168,7 +184,8 @@ def build_reality_prompt(
     license_context: str = "",
     thinking_level: str = "medium",
 ) -> str:
-    """Assemble per-query reality check listing active mounted tools, fleet aliases, and reasoning depth."""
+    """Assemble per-query reality check listing active mounted tools and fleet aliases."""
+    _ = thinking_level
     fleet = fleet_context or build_fleet_context()
     parts = [
         f"REALITY_CHECK: Active mounted tools: [{manifest_str}].\nVerify tool names against this list before every call.",
@@ -176,15 +193,11 @@ def build_reality_prompt(
     ]
     if license_context:
         parts.append(license_context)
-    parts.append(f"[SYSTEM COGNITIVE BOUNDS: Execute with {thinking_level.upper()} reasoning depth.]")
     return "\n\n".join(parts)
 
 
-def get_ceiling_directive(outward_receipts_count: int) -> Optional[str]:
-    """Force final synthesis once evidence ceiling (`>= 14` tool calls) is reached."""
-    if outward_receipts_count >= 14:
-        return (
-            f"\n\n[SYSTEM: EVIDENCE CEILING REACHED ({outward_receipts_count} tool calls executed)]\n"
-            "You have sufficient live telemetry. Do NOT call any further tools. Synthesize your findings NOW."
-        )
+def get_ceiling_directive(outward_receipts_count: int, max_steps: int = 40) -> Optional[str]:
+    """Force final synthesis only when the high emergency step ceiling is approached."""
+    if outward_receipts_count >= max(1, max_steps - 2):
+        return EMERGENCY_WRAPUP_DIRECTIVE
     return None

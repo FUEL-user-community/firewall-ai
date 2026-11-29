@@ -25,6 +25,7 @@ from core.panos.ops import (
 )
 from core.panos.posture import (
     get_device_inventory,
+    get_device_profile,
     get_registered_tags,
     get_rule_hit_counts,
     get_telemetry_snapshot,
@@ -161,6 +162,7 @@ class ToolKeeper:
             return list(self._tools_cache)
 
         tools: list = [
+            get_device_profile,
             test_security_policy,
             test_nat_policy,
             test_routing_fib,

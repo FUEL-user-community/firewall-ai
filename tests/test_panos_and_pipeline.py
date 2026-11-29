@@ -1,26 +1,34 @@
 from types import SimpleNamespace
 
+from pydantic import ValidationError
+import pytest
+
 from core.brain import CoreBrain, InvestigationState
 from core.panos import config as panos_config
 from core.panos import ops as panos_ops
 from core.panos import posture as panos_posture
 from core.panos.client import normalize_panos_op_cli
-from core.pipeline.genai_compat import _GenaiV2PartView
-from core.pipeline.model_config import classify_mode
-from core.pipeline.synthesizer import ResponseSynthesizer
+from core.pipeline.genai_compat import _GenaiV2CompatChat, _GenaiV2PartView
+from core.pipeline.model_config import classify_mode, get_thinking_level
+from core.pipeline.outcomes import classify_outcome
+from core.pipeline.prompt_assembler import build_reality_prompt
+from core.pipeline.synthesizer import ResponseSynthesizer, audit_grounded_response
 from core.pipeline.tool_executor import ToolExecutor
-from core.pipeline.tool_schemas import ExecuteLogQueryArgs
+from core.pipeline.tool_keeper import ToolKeeper
+from core.pipeline.tool_schemas import ExecuteLogQueryArgs, GetLiveConfigArgs
 from core.safety.circuit_breaker import CircuitBreaker
 from core.safety.hitl import TerminalHITLProvider
 from core.safety.policy_engine import PolicyEngine
 
 
 class _FakeClient:
-    def __init__(self, op_fn=None, get_fn=None, vsys="vsys1"):
+    def __init__(self, op_fn=None, get_fn=None, show_fn=None, vsys="vsys1"):
         self.op_calls = []
         self.get_calls = []
+        self.show_calls = []
         self._op_fn = op_fn or (lambda _cmd: (200, "<response status='success'><result/></response>"))
         self._get_fn = get_fn or (lambda _xpath: (200, "<response status='success'><result/></response>"))
+        self._show_fn = show_fn or self._get_fn
         self.vsys = vsys
         self.virtual_router = "default"
 
@@ -31,6 +39,10 @@ class _FakeClient:
     def execute_get(self, xpath: str, timeout: int = 15):
         self.get_calls.append(xpath)
         return self._get_fn(xpath)
+
+    def execute_show(self, xpath: str, timeout: int = 15):
+        self.show_calls.append(xpath)
+        return self._show_fn(xpath)
 
 
 class _FakePool:
@@ -93,9 +105,9 @@ def test_packet_walk_uses_pre_nat_ip_and_post_nat_zone(monkeypatch) -> None:
         if "<fib-lookup>" in cmd and "<ip>198.51.100.5</ip>" in cmd:
             return 200, "<response status='success'><result><interface>ethernet1/1</interface><nh>198.51.100.1</nh></result></response>"
         if "<fib-lookup>" in cmd and "<ip>203.0.113.10</ip>" in cmd:
-            return 200, "<response status='success'><result><interface>ethernet1/2</interface><nh>0.0.0.0</nh></result></response>"
+            return 200, "<response status='success'><result><interface>ethernet1/2</interface><nh>ip</nh><ip>203.0.113.1</ip></result></response>"
         if "<fib-lookup>" in cmd and "<ip>10.20.30.40</ip>" in cmd:
-            return 200, "<response status='success'><result><interface>ethernet1/3</interface><nh>10.20.30.1</nh></result></response>"
+            return 200, "<response status='success'><result><interface>ethernet1/3</interface><nh>ip</nh><ip>10.20.30.1</ip></result></response>"
         if "<nat-policy-match>" in cmd:
             return 200, (
                 "<response status='success'><result><rules><entry>"
@@ -115,6 +127,8 @@ def test_packet_walk_uses_pre_nat_ip_and_post_nat_zone(monkeypatch) -> None:
     assert "evaluated_to_zone: dmz" in out
     assert "evaluated_destination_ip: 203.0.113.10" in out
     assert "effective_post_nat_destination: 10.20.30.40" in out
+    assert "next_hop: 203.0.113.1" in out
+    assert "next_hop: 10.20.30.1" in out
     sec_calls = [c for c in client.op_calls if "<security-policy-match>" in c]
     assert sec_calls and "<to>dmz</to>" in sec_calls[0] and "<destination>203.0.113.10</destination>" in sec_calls[0]
 
@@ -134,6 +148,7 @@ def test_get_counter_delta_subtracts_without_delta_yes(monkeypatch) -> None:
 
     def fake_op(cmd: str):
         assert "delta yes" not in cmd.lower()
+        assert 'filter severity "drop"' in cmd
         res = samples[idx["i"]]
         idx["i"] += 1
         return 200, res
@@ -232,6 +247,10 @@ def test_core_brain_catches_circuit_breaker_from_tool_execution() -> None:
 def test_normalize_cli_and_rule_hit_counts_vsys(monkeypatch) -> None:
     assert normalize_panos_op_cli("show session all filter source 10.0.0.1") == 'show session all filter source "10.0.0.1"'
     assert normalize_panos_op_cli("ping 1.1.1.1") == 'ping host "1.1.1.1"'
+    assert normalize_panos_op_cli("show interface hardware") == "<show><interface>hardware</interface></show>"
+    assert normalize_panos_op_cli("show interface all") == "<show><interface>all</interface></show>"
+    assert normalize_panos_op_cli("show user server-monitor state all") == 'show user server-monitor state "all"'
+    assert normalize_panos_op_cli("show user user-id-agent state all") == 'show user user-id-agent state "all"'
 
     client = _FakeClient(vsys="vsys2")
     monkeypatch.setattr(panos_posture.PanOSClientPool, "get_instance", classmethod(lambda cls: _FakePool(client)))
@@ -239,16 +258,27 @@ def test_normalize_cli_and_rule_hit_counts_vsys(monkeypatch) -> None:
     assert client.op_calls and '<entry name="vsys2">' in client.op_calls[0]
 
 
-def test_native_thoughts_peripheral_state_and_classify_mode() -> None:
+def test_native_thoughts_peripheral_state_and_classify_mode(monkeypatch) -> None:
     thought_view = _GenaiV2PartView(SimpleNamespace(thought=True, text="**Plan**\nCheck FIB first", function_call=None))
     assert thought_view.text == ""
     assert "Check FIB first" in thought_view.thought_text
 
-    assert classify_mode("why is /opt/panlogs at 92%") == "diagnostic"
-    assert classify_mode("what zone is 10.1.1.5 in") == "diagnostic"
-    assert classify_mode("10.1.1.5 to 8.8.8.8 dropped") == "investigate"
-    assert classify_mode("audit permitted-ip") == "investigate"
-    assert classify_mode("intermittent packet loss on ethernet1/1") == "investigate"
+    monkeypatch.delenv("GEMINI_THINKING_LEVEL", raising=False)
+    assert classify_mode("why is /opt/panlogs at 92%") == "default"
+    assert classify_mode("check health against rules") == "default"
+    assert classify_mode("check health", target_mode="deep") == "deep"
+    assert classify_mode("show arp", target_mode="quick") == "quick"
+
+    assert get_thinking_level("default", model_name="gemini-4-neon") == "high"
+    assert get_thinking_level("deep", model_name="gemini-4-neon") == "xhigh"
+    assert get_thinking_level("quick", model_name="gemini-4-neon") == "low"
+    assert get_thinking_level("default", model_name="gemini-2.5-pro") == "medium"
+    assert get_thinking_level("deep", model_name="gemini-2.5-pro") == "high"
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", "low")
+    assert get_thinking_level("default", model_name="gemini-4-neon") == "low"
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", "xhigh")
+    assert get_thinking_level("default", model_name="gemini-3-pro") == "high"
+    monkeypatch.delenv("GEMINI_THINKING_LEVEL", raising=False)
 
     import threading
 
@@ -290,3 +320,495 @@ def test_native_thoughts_peripheral_state_and_classify_mode() -> None:
 
     brain.reset_resident_session()
     assert brain._format_peripheral_context("fw-hq") == ""
+
+
+def test_get_device_profile_eol_panorama_and_cache(monkeypatch) -> None:
+    panos_posture.clear_device_profile_cache()
+    calls = []
+
+    def fake_op(cmd: str):
+        calls.append(cmd)
+        if cmd == "show system info":
+            return 200, (
+                "<response status='success'><result><system>"
+                "<hostname>fw-test</hostname><model>PA-VM</model>"
+                "<sw-version>10.0.12-h3</sw-version>"
+                "<time>Sat Nov 28 16:20:00 PST 2026</time>"
+                "<uptime>0 days, 1:46:52</uptime>"
+                "<ip-address>192.168.1.254</ip-address><netmask>255.255.255.0</netmask>"
+                "<multi-vsys>off</multi-vsys>"
+                "</system></result></response>"
+            )
+        if cmd == "show high-availability state":
+            return 200, "<response status='success'><result><enabled>yes</enabled><group><mode>Active-Passive</mode><local-info><state>active</state></local-info></group></result></response>"
+        if cmd == "show panorama-status":
+            return 200, "<response status='success'><result><panorama-server><entry><server>10.0.0.10</server><connected>yes</connected></entry></panorama-server></result></response>"
+        if "<changes/>" in cmd:
+            return 200, "<response status='success'><result><journal><entry><xpath>/config/devices/entry/deviceconfig/system</xpath></entry></journal></result></response>"
+        if cmd == "request license info":
+            return 200, "<response status='success'><result><licenses><entry><feature>Threat Prevention</feature><expired>yes</expired><expires>May 21, 2026</expires></entry></licenses></result></response>"
+        return 200, "<response status='success'><result/></response>"
+
+    client = _FakeClient(op_fn=fake_op)
+    monkeypatch.setattr(panos_posture, "_get_pool", lambda: _FakePool(client))
+
+    first = panos_posture.get_device_profile(include_licenses=False, target_device="fw-test")
+    assert "is_eol: true" in first
+    assert "ha_state: active" in first
+    assert "panorama_managed: 'yes'" in first or "panorama_managed: yes" in first
+    assert "pending_uncommitted_changes: 'yes'" in first or "pending_uncommitted_changes: yes" in first
+
+    call_count_after_first = len(calls)
+    cached = panos_posture.get_device_profile(include_licenses=False, target_device="fw-test")
+    assert cached == first
+    assert len(calls) == call_count_after_first
+
+    with_lic = panos_posture.get_device_profile(include_licenses=True, target_device="fw-test")
+    assert "Threat Prevention (May 21, 2026)" in with_lic
+    panos_posture.clear_device_profile_cache("fw-test")
+
+
+def test_widened_config_hooks_and_audit_grounded_response(monkeypatch) -> None:
+    def fake_get(xpath: str):
+        if xpath.endswith("/rulebase/security/rules"):
+            return 200, "<response status='success'><result><rules><entry name='r1'/></rules></result></response>"
+        if xpath.endswith("/default-security-rules"):
+            return 200, "<response status='success'><result><default-security-rules><rules><entry name='interzone-default'><action>allow</action></entry></rules></default-security-rules></result></response>"
+        if xpath.endswith("/pre-rulebase/security"):
+            return 200, "<response status='success'><result><security><rules><entry name='pan-r1'/></rules></security></result></response>"
+        if xpath.endswith("/deviceconfig/system"):
+            return 200, "<response status='success'><result><system><ip-address>192.168.1.254</ip-address><netmask>255.255.255.0</netmask></system></result></response>"
+        return 200, "<response status='success'><result/></response>"
+
+    def fake_op(cmd: str):
+        if cmd == "show admins":
+            return 200, "<response status='success'><result><admins><entry><admin>admin</admin><from>192.168.1.50</from><type>SSH</type></entry></admins></result></response>"
+        return 200, "<response status='success'><result/></response>"
+
+    client = _FakeClient(op_fn=fake_op, get_fn=fake_get)
+    monkeypatch.setattr(panos_config, "_get_pool", lambda: _FakePool(client))
+
+    rules_out = panos_config.get_live_config("/config/devices/entry/vsys/entry/rulebase/security/rules")
+    assert rules_out.startswith("# config_scope: running\n")
+    assert "interzone-default" in rules_out
+    assert "/config/devices/entry/vsys/entry/rulebase/security/rules" in client.show_calls
+    assert "/config/devices/entry/vsys/entry/rulebase/default-security-rules" in client.show_calls
+
+    pan_out = panos_config.get_live_config(
+        "/config/panorama/vsys/entry[@name='vsys1']/pre-rulebase/security",
+        scope="candidate",
+    )
+    assert pan_out.startswith("# config_scope: candidate\n")
+    assert "pan-r1" in pan_out
+    assert "/config/panorama/vsys/entry[@name='vsys1']/pre-rulebase/security" in client.get_calls
+
+    bad_scope = panos_config.get_live_config("/config/shared/address", scope="bogus")
+    assert bad_scope.startswith("ERROR:")
+    with pytest.raises(ValidationError):
+        GetLiveConfigArgs(xpath="/config/shared/address", scope="bogus")
+
+    sys_out = panos_config.get_live_config("/config/devices/entry/deviceconfig/system")
+    assert "admin from 192.168.1.50 (SSH)" in sys_out
+
+    audited_candidate = audit_grounded_response(
+        "Configure permitted-ip [Step 1] and review [Step 9].",
+        receipts=[
+            {
+                "tool": "get_live_config",
+                "status": "success",
+                "args": {"xpath": "/config/devices/entry/vsys/entry/rulebase/security", "scope": "candidate"},
+            },
+            {"tool": "license_info", "status": "failed", "args": {}},
+        ],
+    )
+    assert "Step 9 (out of range" in audited_candidate
+    assert "Run `show admins` before committing `permitted-ip`" in audited_candidate
+    assert "scope='candidate'" in audited_candidate
+
+    audited_running = audit_grounded_response(
+        "Verified [Step 1].",
+        receipts=[
+            {"tool": "get_live_config", "status": "success", "args": {"xpath": "/config/devices/entry/vsys/entry/rulebase/security"}},
+        ],
+    )
+    assert audited_running == "Verified [Step 1]."
+
+    clean = audit_grounded_response(
+        "Verified [Step 1] and [Step 2] with permitted-ip.",
+        receipts=[
+            {"tool": "get_device_profile", "status": "success", "args": {}},
+            {"tool": "get_live_config", "status": "success", "args": {"xpath": "/config/devices/entry/deviceconfig/system"}},
+        ],
+    )
+    assert clean == "Verified [Step 1] and [Step 2] with permitted-ip."
+
+
+def test_open_minded_wall_allows_over_14_steps_without_turn_leak(monkeypatch) -> None:
+    import threading
+
+    monkeypatch.delenv("NEO_MAX_STEPS", raising=False)
+    monkeypatch.delenv("NEO_MAX_TURNS", raising=False)
+
+    def probe_item(idx: str) -> str:
+        return f"ok:{idx}"
+
+    sent_payloads = []
+
+    class _FakeChat:
+        def __init__(self):
+            self.turn_idx = 0
+
+        def send_message(self, payload, disable_tools=False):
+            sent_payloads.append((payload, disable_tools))
+            if self.turn_idx < 16:
+                self.turn_idx += 1
+                return SimpleNamespace(
+                    text="",
+                    parts=[
+                        SimpleNamespace(
+                            text="",
+                            function_call=SimpleNamespace(name="probe_item", args={"idx": str(self.turn_idx)}),
+                        )
+                    ],
+                )
+            return SimpleNamespace(
+                text="All 16 checks completed [Step 16].",
+                parts=[SimpleNamespace(text="All 16 checks completed [Step 16].", function_call=None)],
+            )
+
+    class _FakeModel:
+        def start_chat(self, **_kw):
+            return _FakeChat()
+
+    brain = CoreBrain.__new__(CoreBrain)
+    brain.api_key = "fake"
+    brain.model = _FakeModel()
+    brain.model_name = "gemini-4-neon"
+    brain.tools = [probe_item]
+    brain.keeper = SimpleNamespace(get_tools=lambda: [probe_item])
+    brain.policy = PolicyEngine("READ_ONLY")
+    brain.hitl = None
+    brain.synthesizer = ResponseSynthesizer()
+    brain.license_context = ""
+    brain._resident_memory = []
+    brain._session_facts = {}
+    brain._memory_lock = threading.Lock()
+
+    out = brain.investigate("audit all planes", return_details=True)
+    assert len(out["receipts"]) == 16
+    assert len(brain.get_resident_memory_snapshot()[-1]["tools"]) == 16
+    assert "All 16 checks completed [Step 16]." in out["verdict"]
+    for payload, disable_tools in sent_payloads:
+        assert disable_tools is False
+        flat = "\n".join(str(item) for item in (payload if isinstance(payload, list) else [payload]))
+        assert "Turn " not in flat
+        assert "of 14" not in flat
+        assert "EVIDENCE CEILING" not in flat
+
+    brain._record_resident_turn("q1", [], "A" * 2500)
+    brain._record_resident_turn("q2", [], "B" * 2500)
+    brain._record_resident_turn("q3", [], "C" * 2500)
+    mem_text = brain._format_resident_memory()
+    assert ("A" * 1197 + "...") in mem_text
+    assert ("A" * 1500) not in mem_text
+    assert ("B" * 2500) in mem_text
+    assert ("C" * 2500) in mem_text
+    assert "answer directly without re-running tools" in mem_text
+
+
+def test_emergency_wall_and_mid_turn_breaker_parity(monkeypatch) -> None:
+    import threading
+
+    monkeypatch.setenv("NEO_MAX_STEPS", "10")
+    monkeypatch.delenv("NEO_MAX_TURNS", raising=False)
+
+    def probe_item(idx: str) -> str:
+        return f"ok:{idx}"
+
+    sent_payloads = []
+
+    class _CeilingChat:
+        def __init__(self):
+            self.call_num = 0
+
+        def send_message(self, payload, disable_tools=False):
+            sent_payloads.append((payload, disable_tools))
+            if disable_tools:
+                return SimpleNamespace(
+                    text="Synthesized from 8 steps [Step 8].",
+                    parts=[SimpleNamespace(text="Synthesized from 8 steps [Step 8].", function_call=None)],
+                )
+            self.call_num += 1
+            return SimpleNamespace(
+                text="",
+                parts=[
+                    SimpleNamespace(
+                        text="",
+                        function_call=SimpleNamespace(name="probe_item", args={"idx": str(self.call_num)}),
+                    )
+                ],
+            )
+
+    class _CeilingModel:
+        def start_chat(self, **_kw):
+            return _CeilingChat()
+
+    brain = CoreBrain.__new__(CoreBrain)
+    brain.api_key = "fake"
+    brain.model = _CeilingModel()
+    brain.model_name = "gemini-4-neon"
+    brain.tools = [probe_item]
+    brain.keeper = SimpleNamespace(get_tools=lambda: [probe_item])
+    brain.policy = PolicyEngine("READ_ONLY")
+    brain.hitl = None
+    brain.synthesizer = ResponseSynthesizer()
+    brain.license_context = ""
+    brain._resident_memory = []
+    brain._session_facts = {}
+    brain._memory_lock = threading.Lock()
+
+    out = brain.investigate("run ceiling test", return_details=True)
+    assert len(out["receipts"]) == 8
+    assert "Synthesized from 8 steps" in out["verdict"]
+    last_payload, last_disabled = sent_payloads[-1]
+    assert last_disabled is True
+    assert any("Tool execution is complete for this turn" in str(x) for x in last_payload)
+    assert not any(
+        "Turn " in str(x) or "LIMIT" in str(x) or "8" in str(x)
+        for x in last_payload
+        if isinstance(x, str)
+    )
+
+    # Mid-turn CircuitBreakerError parity on 3 parallel calls where step 2 trips max_steps=10 via max_loops=2 or similar.
+    # Force breaker failure spiral on 2nd of 3 parallel calls (with max_consecutive_failures via monkeypatch on CircuitBreaker default).
+    monkeypatch.setenv("NEO_MAX_STEPS", "10")
+    fail_sent = []
+
+    def fail_probe(idx: str) -> str:
+        return "ERROR: bad query"
+
+    class _ParallelBreakerChat:
+        def send_message(self, payload, disable_tools=False):
+            fail_sent.append((payload, disable_tools))
+            if disable_tools:
+                return SimpleNamespace(
+                    text="Halted partial report",
+                    parts=[SimpleNamespace(text="Halted partial report", function_call=None)],
+                )
+            return SimpleNamespace(
+                text="",
+                parts=[
+                    SimpleNamespace(text="", function_call=SimpleNamespace(name="fail_probe", args={"idx": "1"})),
+                    SimpleNamespace(text="", function_call=SimpleNamespace(name="fail_probe", args={"idx": "2"})),
+                    SimpleNamespace(text="", function_call=SimpleNamespace(name="fail_probe", args={"idx": "3"})),
+                ],
+            )
+
+    class _ParallelBreakerModel:
+        def start_chat(self, **_kw):
+            return _ParallelBreakerChat()
+
+    import core.brain as brain_mod
+
+    orig_cb = brain_mod.CircuitBreaker
+    monkeypatch.setattr(
+        brain_mod,
+        "CircuitBreaker",
+        lambda **kw: orig_cb(max_steps=kw.get("max_steps", 10), max_loops=4, max_consecutive_failures=2),
+    )
+
+    brain2 = CoreBrain.__new__(CoreBrain)
+    brain2.api_key = "fake"
+    brain2.model = _ParallelBreakerModel()
+    brain2.model_name = "gemini-4-neon"
+    brain2.tools = [fail_probe]
+    brain2.keeper = SimpleNamespace(get_tools=lambda: [fail_probe])
+    brain2.policy = PolicyEngine("READ_ONLY")
+    brain2.hitl = None
+    brain2.synthesizer = ResponseSynthesizer()
+    brain2.license_context = ""
+    brain2._resident_memory = []
+    brain2._session_facts = {}
+    brain2._memory_lock = threading.Lock()
+
+    out2 = brain2.investigate("parallel break test", return_details=True)
+    assert out2["verdict"].startswith("[HALTED] Investigation halted by Safety Governor")
+    assert len(out2["receipts"]) == 2
+    reflection_payload, reflection_disabled = fail_sent[-1]
+    assert reflection_disabled is True
+    fn_resps = [p for p in reflection_payload if getattr(p, "function_response", None) is not None]
+    assert len(fn_resps) == 3
+    assert "[Step 1 | FAILED]" in fn_resps[0].function_response.response["result"]
+    assert "[Step 2 | FAILED]" in fn_resps[1].function_response.response["result"]
+    assert "[HALTED]" in fn_resps[2].function_response.response["result"]
+    assert "FAILURE SPIRAL DETECTED" in str(reflection_payload[-1])
+
+    fake_types = SimpleNamespace(
+        AutomaticFunctionCallingConfig=lambda **kw: ("AFC", kw),
+        ToolConfig=lambda **kw: ("ToolConfig", kw),
+        FunctionCallingConfig=lambda **kw: ("FCC", kw),
+        ThinkingConfig=lambda **kw: ("Thinking", kw),
+        GenerateContentConfig=lambda **kw: kw,
+    )
+    fake_client = SimpleNamespace(chats=SimpleNamespace(create=lambda **_kw: SimpleNamespace()))
+    chat_with_tools = _GenaiV2CompatChat(
+        client=fake_client,
+        genai_types=fake_types,
+        model_name="gemini-4-neon",
+        tools=[fail_probe],
+        system_instruction="sys",
+        safety_settings=None,
+    )
+    cfg_disabled = chat_with_tools._build_config(disable_tools=True)
+    assert cfg_disabled["tools"] == [fail_probe]
+    assert cfg_disabled["tool_config"] == ("ToolConfig", {"function_calling_config": ("FCC", {"mode": "NONE"})})
+
+    chat_no_tools = _GenaiV2CompatChat(
+        client=fake_client,
+        genai_types=fake_types,
+        model_name="gemini-4-neon",
+        tools=[],
+        system_instruction="sys",
+        safety_settings=None,
+    )
+    cfg_no_tools = chat_no_tools._build_config(disable_tools=True)
+    assert "tools" not in cfg_no_tools
+    assert "tool_config" not in cfg_no_tools
+
+
+def test_macro_partial_outcome_and_app_tools_cleanup() -> None:
+    partial_out = (
+        "--- CMD: show session info ---\n"
+        "<response status='success'><result><num-active>10</num-active></result></response>\n"
+        "--- CMD: show running application setting ---\n"
+        "<response status='success'><result><ok/></result></response>\n"
+        "--- CMD: show system statistics application ---\n"
+        "PAN-OS API Error: HTTP 400 - <response status='error'><msg>invalid client cli</msg></response>"
+    )
+    assert classify_outcome(partial_out) == "partial"
+
+    all_failed = (
+        "--- CMD: a ---\n"
+        "PAN-OS API Error: HTTP 400 - bad\n"
+        "--- CMD: b (FAILED) ---\n"
+        "Error: boom"
+    )
+    assert classify_outcome(all_failed) == "failed"
+
+    all_ok = (
+        "--- CMD: a ---\n"
+        "<response status='success'><result/></response>\n"
+        "--- CMD: b ---\n"
+        "uptime: 1d"
+    )
+    assert classify_outcome(all_ok) == "success"
+
+    assert (
+        audit_grounded_response(
+            "Observed [Step 1].",
+            receipts=[{"tool": "app_telemetry", "status": "partial", "args": {}}],
+        )
+        == "Observed [Step 1]."
+    )
+
+    keeper = ToolKeeper()
+    mounted_names = {fn.__name__ for fn in keeper.get_tools()}
+    assert "app_stats" not in mounted_names
+    assert "app_cache_summary" not in mounted_names
+    assert "routing_static" not in mounted_names
+    assert "routing_bgp" not in mounted_names
+    for removed in (
+        "find_command",
+        "test_wildfire_reg",
+        "sdwan_status",
+        "list_predefined_reports",
+        "botnet_report",
+        "user_group_members",
+    ):
+        assert removed not in mounted_names
+    assert "app_telemetry" in mounted_names
+    assert keeper.commands["interface_hardware"]["cmd"] == "<show><interface>hardware</interface></show>"
+    assert keeper.commands["global_counters_filter"]["cmd"] == 'show counter global filter severity "{filter}"'
+    assert keeper.commands["user_server_monitor"]["cmd"] == 'show user server-monitor state "all"'
+    assert keeper.commands["userid_infrastructure_health"]["commands"][:2] == [
+        'show user server-monitor state "all"',
+        'show user user-id-agent state "all"',
+    ]
+
+    app_rec = panos_posture.parse_predefined_app_xml(
+        "<entry name='ssl'><category>networking</category>"
+        "<default><port><member>tcp/443</member></port></default>"
+        "<references><entry name='Wikipedia'><link>https://en.wikipedia.org</link></entry></references>"
+        "</entry>",
+        app_name="ssl",
+    )
+    assert app_rec is not None
+    assert app_rec["name"] == "ssl"
+    assert "tcp/443" in app_rec["default_ports"]
+
+
+def test_version_b_reality_prompt_and_state_aware_licenses(monkeypatch) -> None:
+    import threading
+
+    monkeypatch.setattr("core.brain.build_fleet_context", lambda: "FLEET_INVENTORY: mock")
+
+    rp = build_reality_prompt("get_device_profile, license_info", thinking_level="high")
+    assert "SYSTEM COGNITIVE BOUNDS" not in rp
+    assert "REALITY_CHECK:" in rp
+
+    brain = CoreBrain.__new__(CoreBrain)
+    brain.license_context = (
+        "Subscriptions: unverified this session (use get_device_profile(include_licenses=True) for audits, "
+        "or license_info for a single lookup, before assuming Threat/WildFire/URL enforcement)."
+    )
+    brain._resident_memory = []
+    brain._session_facts = {}
+    brain._memory_lock = threading.Lock()
+
+    st_fw1 = InvestigationState(
+        trace_id="t1",
+        manifest_str="get_device_profile, license_info",
+        thinking_level="high",
+        base_config=None,
+        circuit_breaker=CircuitBreaker(),
+        tool_executor=None,
+        target_device="fw1",
+    )
+    st_fw2 = InvestigationState(
+        trace_id="t2",
+        manifest_str="get_device_profile, license_info",
+        thinking_level="high",
+        base_config=None,
+        circuit_breaker=CircuitBreaker(),
+        tool_executor=None,
+        target_device="fw2",
+    )
+
+    assert "Subscriptions: unverified this session" in brain._build_reality_prompt(st_fw1)
+
+    # Bare get_device_profile (include_licenses=False, no licenses block) must NOT mark licenses_verified.
+    brain._update_session_facts(
+        "fw1",
+        [{"tool": "get_device_profile", "status": "success", "args": {"include_licenses": False}, "raw_output": "model: PA-VM\n"}],
+    )
+    assert "Subscriptions: unverified this session" in brain._build_reality_prompt(st_fw1)
+
+    # get_device_profile with include_licenses=True marks fw1 verified, leaving fw2 unverified.
+    brain._update_session_facts(
+        "fw1",
+        [{"tool": "get_device_profile", "status": "success", "args": {"include_licenses": True}, "raw_output": "model: PA-VM\nlicenses:\n  active_count: 0\n"}],
+    )
+    assert "Subscriptions: unverified this session" not in brain._build_reality_prompt(st_fw1)
+    assert "Subscriptions: unverified this session" in brain._build_reality_prompt(st_fw2)
+
+    # license_info on fw2 also marks fw2 verified.
+    brain._update_session_facts(
+        "fw2",
+        [{"tool": "license_info", "status": "success", "args": {}, "raw_output": "Threat Prevention: valid"}],
+    )
+    assert "Subscriptions: unverified this session" not in brain._build_reality_prompt(st_fw2)
+
+    # Reset clears verification state for both devices.
+    brain.reset_resident_session()
+    assert "Subscriptions: unverified this session" in brain._build_reality_prompt(st_fw1)
+    assert "Subscriptions: unverified this session" in brain._build_reality_prompt(st_fw2)

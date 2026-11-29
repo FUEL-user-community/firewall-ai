@@ -252,10 +252,16 @@ def normalize_panos_op_cli(cli_cmd: str) -> str:
         return "<show><arp><entry name='all'/></arp></show>"
     if low_exact == "show mac all":
         return "<show><mac>all</mac></show>"
+    if low_exact == "show interface all":
+        return "<show><interface>all</interface></show>"
     if low_exact == "show interface hardware":
-        return "<show><interface><hardware/></interface></show>"
+        return "<show><interface>hardware</interface></show>"
     if low_exact == "show system disk-space files":
         return "show system disk-space"
+    if low_exact == "show user server-monitor state all":
+        return 'show user server-monitor state "all"'
+    if low_exact == "show user user-id-agent state all":
+        return 'show user user-id-agent state "all"'
 
     tokens = _tokenize_preserving_quotes(clean)
     if not tokens:
@@ -293,7 +299,7 @@ def normalize_panos_op_cli(cli_cmd: str) -> str:
                 should_quote = True
             elif prev_low in _SCALAR_VALUE_PARENTS:
                 should_quote = True
-            elif prev_low == "interface" and low_tok != "hardware":
+            elif prev_low == "interface":
                 should_quote = True
             elif prev_low == "name" and prev2_low in ("group", "application", "profile", "rule", "vsys-name"):
                 should_quote = True
@@ -447,7 +453,7 @@ class PanOSClient:
                     return 200, _normalize_xml_response(fn())
                 except PanDeviceError as exc:
                     if catch_pandevice_400:
-                        logger.error(f"[{self.device_name}] PAN-OS {op_label} error: {exc}")
+                        logger.warning(f"[{self.device_name}] PAN-OS {op_label} error: {exc}")
                         return 400, _format_error_xml(exc)
                     logger.error(f"[{self.device_name}] {op_label} failed: {exc}", exc_info=True)
                     return 500, _format_error_xml(exc)
@@ -497,7 +503,12 @@ class PanOSClient:
             self.fw.xapi.report(reporttype=clean_type, reportname=clean_name, timeout=timeout)
             return self.fw.xapi.xml_result()
 
-        return self._run_read_with_retry(f"execute_report({report_name})", timeout, _run_report)
+        return self._run_read_with_retry(
+            f"execute_report({report_name})",
+            timeout,
+            _run_report,
+            catch_pandevice_400=True,
+        )
 
     def execute_get(self, xpath: str, timeout: int = 15) -> Tuple[int, str]:
         """Execute a read-only configuration lookup (`type=config&action=get`)."""
@@ -511,6 +522,19 @@ class PanOSClient:
             return self.fw.xapi.xml_result()
 
         return self._run_read_with_retry("execute_get", timeout, _run_get, catch_pandevice_400=True)
+
+    def execute_show(self, xpath: str, timeout: int = 15) -> Tuple[int, str]:
+        """Execute a read-only active running configuration lookup (`type=config&action=show`)."""
+        if not xpath or not isinstance(xpath, str):
+            return 400, _format_error_xml("Invalid or empty XPath provided")
+
+        clean_xpath = xpath.strip()
+
+        def _run_show():
+            self.fw.xapi.show(xpath=clean_xpath)
+            return self.fw.xapi.xml_result()
+
+        return self._run_read_with_retry("execute_show", timeout, _run_show, catch_pandevice_400=True)
 
 
 class PanOSClientPool:

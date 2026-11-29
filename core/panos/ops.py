@@ -537,7 +537,11 @@ def test_packet_walk(
     if pre_fib_data is None:
         return pre_fib_err or "ERROR: [test_packet_walk] Pre-NAT FIB lookup failed."
     pre_fib_intf = _find_yaml_val(pre_fib_data, "interface") or _find_yaml_val(pre_fib_data, "egress-interface")
-    pre_fib_nh = _find_yaml_val(pre_fib_data, "next-hop") or _find_yaml_val(pre_fib_data, "nexthop")
+    pre_fib_nh = (
+        _find_yaml_val(pre_fib_data, "next-hop")
+        or _find_yaml_val(pre_fib_data, "nexthop")
+        or _find_yaml_val(pre_fib_data, "ip")
+    )
     effective_pre_nat_intf = str(pbf_egress_intf or pre_fib_intf or "") or None
     pre_nat_to_zone = if_to_zone.get(effective_pre_nat_intf) if effective_pre_nat_intf else None
 
@@ -575,6 +579,7 @@ def test_packet_walk(
             post_fib_nh = (
                 _find_yaml_val(post_fib_data, "next-hop")
                 or _find_yaml_val(post_fib_data, "nexthop")
+                or _find_yaml_val(post_fib_data, "ip")
                 or pre_fib_nh
             )
 
@@ -680,7 +685,8 @@ def get_counter_delta(
     except (TypeError, ValueError):
         return f"ERROR: [get_counter_delta] Invalid window_sec '{window_sec}'."
 
-    cmd = f'show counter global filter aspect "{aspect_clean}"'
+    filter_key = "severity" if aspect_clean in ("drop", "error", "warn", "info") else "aspect"
+    cmd = f'show counter global filter {filter_key} "{aspect_clean}"'
     try:
         client = _get_pool().get_client(target_device)
         st0, xml0 = client.execute_op(cmd)

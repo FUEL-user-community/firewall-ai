@@ -17,6 +17,7 @@ from contextlib import contextmanager
 import logging
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -31,6 +32,7 @@ from core.cli.meta_commands import (
     _dispatch_shared_meta_command,
     _execute_brain_turn,
     _render_turn_output,
+    parse_effort_prefix,
 )
 from core.cli.parsers import (
     C_BOLD,
@@ -268,6 +270,11 @@ def execute_dual_plane_turn(
     ssh_ring_snapshot: str,
 ) -> str:
     """Execute `<ssh_cmd> | @ <query>` (piped) or `<ssh_cmd> + @ <query>` (concurrent)."""
+    if re.search(r"\bcommit\b", ssh_cmd or "", re.IGNORECASE):
+        from core.panos.posture import clear_device_profile_cache
+
+        clear_device_profile_cache(target_device)
+
     neo_cmd = normalize_dual_neo_query(neo_raw_cmd)
     if not neo_cmd:
         return drain_pty_ssh_command(master_fd, echo_stdout=True)
@@ -289,7 +296,7 @@ def execute_dual_plane_turn(
         return raw_ssh_out
 
     first_tok = neo_cmd.lower().split()[0] if neo_cmd.split() else ""
-    if first_tok in ("help", "reset", "mem", "why", "raw", "walk", "macro", "diff", "delta", "export"):
+    if first_tok in ("help", "reset", "mem", "why", "raw", "profile", "walk", "macro", "diff", "delta", "export"):
         raw_ssh_out = drain_pty_ssh_command(master_fd, echo_stdout=True)
         sys.stdout.write("\n")
         sys.stdout.flush()
@@ -302,15 +309,16 @@ def execute_dual_plane_turn(
     res_holder: Dict[str, Any] = {}
     err_holder: List[Exception] = []
     concurrent_ctx = ssh_ring_snapshot + _maybe_sp3_overlay(ssh_cmd, target_device)
+    effort_mode, eff_query = parse_effort_prefix(neo_cmd)
 
     with _brain_turn_signal_guard(silent_flag=ssh_draining) as (abort_event, _buffered_status, latest_status):
         def _bg_worker() -> None:
             try:
                 res_holder["res"] = brain.investigate(
-                    neo_cmd,
+                    eff_query,
                     status_callback=_buffered_status,
                     target_device=target_device,
-                    target_mode="default",
+                    target_mode=effort_mode,
                     abort_event=abort_event,
                     return_details=True,
                     ssh_context=concurrent_ctx,
@@ -348,7 +356,11 @@ def execute_dual_plane_turn(
     return raw_ssh_out
 
 
-def run_symbiotic_ssh(ssh_spec: str, explicit_device: Optional[str] = None) -> int:
+def run_symbiotic_ssh(
+    ssh_spec: str,
+    explicit_device: Optional[str] = None,
+    thinking_override: Optional[str] = None,
+) -> int:
     """Wrap OpenSSH in a POSIX PTY with inline `@`, `+ @`, and `| @` XML-API diagnostics."""
     if os.name != "posix":
         print(f"{C_RED}Error: '--ssh' PTY mode requires Linux/macOS POSIX pty. Run 'python neo_cli.py' on Windows.{C_RESET}")
@@ -390,6 +402,8 @@ def run_symbiotic_ssh(ssh_spec: str, explicit_device: Optional[str] = None) -> i
                 _enter_raw()
 
     brain, fw_label, purged_count = bootstrap_secure_runtime(quiet=False, tty_guard_factory=_cooked_guard)
+    if thinking_override:
+        os.environ["GEMINI_THINKING_LEVEL"] = thinking_override
     tool_count = len(getattr(brain, "tools", []) or [])
     alias_badge = f" [{resolved_dev}]" if resolved_dev else (f" [{fw_label}]" if fw_label.startswith("offline") else "")
     tls_unverified = os.getenv("PANOS_VERIFY_SSL", "true").strip().lower() in ("false", "0", "no")
@@ -597,6 +611,16 @@ def run_symbiotic_ssh(ssh_spec: str, explicit_device: Optional[str] = None) -> i
                         break
                     continue
 
+                if (
+                    authenticated
+                    and echo_mode is not None
+                    and in_bytes.endswith((b"\r", b"\n"))
+                    and re.search(r"\bcommit\b", echoed_after_prompt or "", re.IGNORECASE)
+                ):
+                    from core.panos.posture import clear_device_profile_cache
+
+                    clear_device_profile_cache(resolved_dev)
+
                 if not _safe_pty_write(master_fd, in_bytes):
                     break
     finally:
@@ -672,6 +696,12 @@ def main() -> int:
     parser.add_argument("--device", type=str, default=None, help="Target firewall alias from config/devices.yaml")
     parser.add_argument("--check", action="store_true", help="Run pre-flight configuration check and exit")
     parser.add_argument("--models", action="store_true", help="List available Gemini models for your API key and exit")
+    parser.add_argument(
+        "--thinking",
+        choices=("low", "medium", "high", "xhigh"),
+        default=None,
+        help="Override Gemini thinking effort level (overrides GEMINI_THINKING_LEVEL)",
+    )
     parser.add_argument("-q", "--query", type=str, default=None, help="Execute a single query and exit")
     parser.add_argument("--verbose", action="store_true", help="Show INFO-level internal pipeline logs")
     args = parser.parse_args()
@@ -690,9 +720,11 @@ def main() -> int:
         return _run_preflight_check()
 
     if args.ssh:
-        return run_symbiotic_ssh(args.ssh, explicit_device=args.device)
+        return run_symbiotic_ssh(args.ssh, explicit_device=args.device, thinking_override=args.thinking)
 
     brain, fw_label, purged_count = bootstrap_secure_runtime(quiet=bool(args.query))
+    if args.thinking:
+        os.environ["GEMINI_THINKING_LEVEL"] = args.thinking
     if args.query:
         _execute_brain_turn(brain, args.query, target_device=args.device)
         return 0

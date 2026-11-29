@@ -24,10 +24,12 @@ class CircuitBreaker:
 
     MAX_CYCLE_PERIOD = 4
 
-    def __init__(self, max_steps: int = 30, max_loops: int = 4):
+    def __init__(self, max_steps: int = 40, max_loops: int = 4, max_consecutive_failures: int = 12):
         self.max_steps = max_steps
         self.max_loops = max_loops
+        self.max_consecutive_failures = max_consecutive_failures
         self.step_count = 0
+        self.consecutive_failures = 0
         self.tool_history: List[Tuple[str, str]] = []
 
     def tick(self) -> None:
@@ -76,6 +78,18 @@ class CircuitBreaker:
             logger.error(f"[BREAKER] CYCLIC LOOP DETECTED (period {period}): {names}.")
             raise CircuitBreakerError(
                 f"CYCLIC LOOP DETECTED: Agent repeated the cycle [{names}] {self.max_loops} times with identical arguments."
+            )
+
+    def track_outcome(self, status: str) -> None:
+        """Reset on `success`/`partial` or trip when consecutive failed/blocked calls hit `max_consecutive_failures`."""
+        if (status or "").strip().lower() in ("success", "partial"):
+            self.consecutive_failures = 0
+            return
+        self.consecutive_failures += 1
+        if self.max_consecutive_failures > 0 and self.consecutive_failures >= self.max_consecutive_failures:
+            logger.error(f"[BREAKER] FAILURE SPIRAL DETECTED ({self.consecutive_failures} consecutive failures).")
+            raise CircuitBreakerError(
+                f"FAILURE SPIRAL DETECTED: {self.consecutive_failures} consecutive failed/blocked tool calls."
             )
 
     def _detect_cycle_period(self) -> int:

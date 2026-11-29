@@ -3,7 +3,7 @@
 # --- MACROS ---
 
 hardware_telemetry:
-  description: "Audit physical/chassis hardware, software status, CPU, memory, and disk partitions"
+  description: "Deep CPU, memory, daemon, and disk partition audit (prefer get_device_profile for initial orientation and get_telemetry_snapshot for live sessions/dataplane CPU)"
   type: "macro"
   commands:
     - "show system info"
@@ -34,24 +34,35 @@ userid_infrastructure_health:
   description: "Audit User-ID server monitors, agents, group list, and IP-to-user mappings"
   type: "macro"
   commands:
-    - "show user server-monitor state all"
-    - "show user user-id-agent state all"
+    - 'show user server-monitor state "all"'
+    - 'show user user-id-agent state "all"'
     - "show user group list"
     - "show user ip-user-mapping all"
 
 app_telemetry:
-  description: "Audit session summary, application settings, and application statistics"
+  description: "Audit session summary and running application settings"
   type: "macro"
   commands:
     - "show session info"
     - "show running application setting"
-    - "show system statistics application"
 
 # --- SYSTEM & HEALTH ---
 
 system_info:
-  description: "Show general system information (model, version, serial, uptime)"
+  description: "Raw 'show system info' dump (prefer get_device_profile for orientation, EoL, HA, and Panorama checks)"
   cmd: "show system info"
+
+panorama_status:
+  description: "Show Panorama management server connection status"
+  cmd: "show panorama-status"
+
+config_diff:
+  description: "Show uncommitted candidate vs. running configuration diff"
+  cmd: "<show><config><diff/></config></show>"
+
+config_list_changes:
+  description: "List uncommitted candidate configuration change paths"
+  cmd: "<show><config><list><changes/></list></config></show>"
 
 system_resources:
   description: "Show management plane CPU, load average, and memory utilization"
@@ -87,10 +98,6 @@ jobs_processed:
   description: "Show recently processed jobs"
   cmd: "show jobs processed"
 
-app_stats:
-  description: "Show running application-cache statistics"
-  cmd: "show running application-cache statistics"
-
 all_jobs:
   description: "Show all system jobs (commits, downloads, autocommits)"
   cmd: "show jobs all"
@@ -119,19 +126,11 @@ interface_details:
 
 interface_hardware:
   description: "Show interface hardware details (MAC, link speed, driver)"
-  cmd: "<show><interface><hardware/></interface></show>"
+  cmd: "<show><interface>hardware</interface></show>"
 
 routing_route:
-  description: "Show the active Routing Table (RIB)"
+  description: "Show the active Routing Table (RIB, including static and BGP routes)"
   cmd: "show routing route"
-
-routing_static:
-  description: "Show Static routes"
-  cmd: "show routing route type static"
-
-routing_bgp:
-  description: "Show BGP routes"
-  cmd: "show routing route type bgp"
 
 routing_bgp_peers:
   description: "Show BGP peer status"
@@ -154,8 +153,8 @@ global_counters:
   cmd: "show counter global"
 
 global_counters_filter:
-  description: "Show global counters filtered by aspect (e.g. drop)"
-  cmd: 'show counter global filter aspect "{filter}"'
+  description: "Show global counters filtered by severity (drop, error, warn, info)"
+  cmd: 'show counter global filter severity "{filter}"'
 
 # --- SESSION & FLOW ---
 
@@ -223,13 +222,9 @@ check_user_ip:
   description: "Check User-ID mapping for a specific IP"
   cmd: 'show user ip-user-mapping ip "{ip}"'
 
-user_group_members:
-  description: "List members of a specific User-ID group"
-  cmd: 'show user group name "{group}"'
-
 user_server_monitor:
   description: "Show connection status to User-ID servers (AD/DC)"
-  cmd: "show user server-monitor state all"
+  cmd: 'show user server-monitor state "all"'
 
 # --- HIGH AVAILABILITY ---
 
@@ -255,34 +250,10 @@ wildfire_disk_usage:
   description: "Show WildFire local cache disk usage"
   cmd: "show wildfire disk-usage"
 
-test_wildfire_reg:
-  description: "Test connectivity and registration with WildFire cloud"
-  cmd: "test wildfire registration"
-
 url_cloud_status:
   description: "Check Advanced URL Filtering cloud connectivity"
   cmd: "show url-cloud status"
 
-sdwan_status:
-  description: "Show SD-WAN summary status"
-  cmd: "show sdwan summary"
-
-list_predefined_reports:
-  description: "List available predefined reports on the appliance"
-  cmd: "show report predefined"
-
-app_cache_summary:
-  description: "Show active application statistics summary"
-  cmd: "show system statistics application"
-
-botnet_report:
-  description: "Run the predefined botnet activity report"
-  cmd: "show report botnet"
-
 test_url_category:
   description: "Check URL categorization on the firewall"
   cmd: 'test url "{url}"'
-
-find_command:
-  description: "Search PAN-OS operational CLI help keywords"
-  cmd: 'find command keyword "{term}"'

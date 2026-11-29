@@ -5,9 +5,11 @@ Exposes fleet inventory, real-time session/CPU telemetry, RAM dynamic IP-to-tag 
 installed predefined/custom App-ID definitions, and rulebase hit counts.
 """
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import logging
 import re
+import threading
+import time
 from typing import Any, Dict, List, Optional
 import xml.etree.ElementTree as ET
 from xml.etree.ElementTree import Element, SubElement, fromstring, tostring
@@ -16,6 +18,77 @@ import yaml
 from core.panos.client import PanOSClientPool, extract_panos_xml_error
 
 logger = logging.getLogger(__name__)
+
+_PANOS_EOL_DATES: Dict[str, str] = {
+    "8.1": "2022-03-01",
+    "9.0": "2022-03-01",
+    "9.1": "2024-05-31",
+    "10.0": "2022-07-16",
+    "10.1": "2025-08-31",
+    "10.2": "2026-02-27",
+    "11.0": "2024-11-17",
+    "11.1": "2027-05-03",
+    "11.2": "2028-05-03",
+}
+
+_PROFILE_CACHE_TTL_SEC = 60.0
+_PROFILE_CACHE: Dict[str, Dict[str, Any]] = {}
+_PROFILE_CACHE_LOCK = threading.Lock()
+
+
+def _get_pool() -> PanOSClientPool:
+    return PanOSClientPool.get_instance()
+
+
+def clear_device_profile_cache(target_device: Optional[str] = None) -> None:
+    """Clear cached `get_device_profile` entries (single target alias or entire cache)."""
+    with _PROFILE_CACHE_LOCK:
+        if target_device is None:
+            _PROFILE_CACHE.clear()
+        else:
+            key = (target_device or "default").strip() or "default"
+            _PROFILE_CACHE.pop(key, None)
+
+
+def _parse_panos_date(raw_time: str) -> date:
+    """Parse PAN-OS clock string into a `date`, falling back to current UTC date."""
+    txt = (raw_time or "").strip()
+    if txt:
+        if m := re.search(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", txt):
+            try:
+                return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            except ValueError:
+                pass
+        if m := re.search(r"([A-Za-z]{3})\s+(\d{1,2})\s+\d{2}:\d{2}:\d{2}(?:\s+[A-Za-z0-9_+-]+)?\s+(\d{4})", txt):
+            try:
+                return datetime.strptime(f"{m.group(1)} {int(m.group(2))} {m.group(3)}", "%b %d %Y").date()
+            except ValueError:
+                pass
+    return datetime.now(timezone.utc).date()
+
+
+def evaluate_panos_eol(sw_version: str, device_time_str: str = "") -> Dict[str, Any]:
+    """Evaluate PAN-OS `major.minor` End-of-Life status against device clock (or UTC today)."""
+    ver = (sw_version or "").strip()
+    m = re.match(r"^(\d+\.\d+)", ver)
+    branch = m.group(1) if m else ""
+    eol_str = _PANOS_EOL_DATES.get(branch)
+    if not eol_str:
+        return {
+            "branch": branch or "unknown",
+            "eol_date": "unknown",
+            "is_eol": False,
+            "status": "unknown",
+        }
+    eol_dt = date.fromisoformat(eol_str)
+    ref_dt = _parse_panos_date(device_time_str)
+    is_eol = ref_dt > eol_dt
+    return {
+        "branch": branch,
+        "eol_date": eol_str,
+        "is_eol": is_eol,
+        "status": f"EOL (ended {eol_str})" if is_eol else f"supported (until {eol_str})",
+    }
 
 _VALID_HIT_COUNT_STYLES = frozenset({
     "security",
@@ -40,7 +113,7 @@ def parse_predefined_app_xml(xml_text: str, app_name: str = "") -> Optional[Dict
     except ET.ParseError:
         return None
 
-    entry = root.find(".//entry")
+    entry = root if root.tag == "entry" else root.find(".//entry")
     if entry is None:
         return None
 
@@ -68,6 +141,188 @@ def parse_predefined_app_xml(xml_text: str, app_name: str = "") -> Optional[Dict
         "evasive": (entry.findtext("evasive-behavior") or "no").strip(),
         "known_vulnerability": (entry.findtext("has-known-vulnerability") or "no").strip(),
     }
+
+
+def get_device_profile(
+    include_licenses: bool = False,
+    refresh: bool = False,
+    target_device: Optional[str] = None,
+) -> str:
+    """
+    Capture a lean O(1) profile of any PAN-OS firewall (hardware/EoL, HA state, Panorama management,
+    pending candidate changes, and optional license summary) using operational XML-API queries only.
+    """
+    cache_key = (target_device or "default").strip() or "default"
+    now_ts = time.monotonic()
+    if not refresh:
+        with _PROFILE_CACHE_LOCK:
+            cached = _PROFILE_CACHE.get(cache_key)
+            if (
+                cached
+                and (now_ts - cached.get("ts", 0.0)) < _PROFILE_CACHE_TTL_SEC
+                and (cached.get("include_licenses", False) or not include_licenses)
+            ):
+                return str(cached["yaml"])
+
+    try:
+        client = _get_pool().get_client(target_device)
+    except Exception as exc:
+        return f"ERROR: [get_device_profile] failed: {exc}"
+
+    profile: Dict[str, Any] = {}
+
+    # 1. System info, EoL evaluation, MGT IP/netmask, content DB versions
+    sys_st, sys_xml = client.execute_op("show system info")
+    if sys_st != 200 or not sys_xml:
+        return f"ERROR: [get_device_profile] 'show system info' failed (HTTP {sys_st})."
+    sys_err = extract_panos_xml_error(sys_xml)
+    if sys_err:
+        return f"ERROR: [get_device_profile] PAN-OS error on 'show system info': {sys_err}"
+
+    try:
+        sys_root = fromstring(sys_xml)
+    except ET.ParseError as exc:
+        return f"ERROR: [get_device_profile] Invalid XML from 'show system info': {exc}"
+
+    sw_version = (sys_root.findtext(".//sw-version") or "").strip()
+    dev_time = (sys_root.findtext(".//time") or "").strip()
+    eol_info = evaluate_panos_eol(sw_version, dev_time)
+
+    profile.update({
+        "hostname": (sys_root.findtext(".//hostname") or "unknown").strip(),
+        "model": (sys_root.findtext(".//model") or "unknown").strip(),
+        "sw_version": sw_version or "unknown",
+        "eol": eol_info,
+        "device_time": dev_time or "unknown",
+        "uptime": (sys_root.findtext(".//uptime") or "unknown").strip(),
+        "mgt_ip": (sys_root.findtext(".//ip-address") or "").strip(),
+        "mgt_netmask": (sys_root.findtext(".//netmask") or "").strip(),
+        "multi_vsys": (sys_root.findtext(".//multi-vsys") or "off").strip().lower(),
+        "content_versions": {
+            "app": (sys_root.findtext(".//app-version") or "unknown").strip(),
+            "threat": (sys_root.findtext(".//threat-version") or "unknown").strip(),
+            "av": (sys_root.findtext(".//av-version") or "unknown").strip(),
+            "wildfire": (sys_root.findtext(".//wildfire-version") or "unknown").strip(),
+            "url_filtering": (sys_root.findtext(".//url-filtering-version") or "unknown").strip(),
+        },
+    })
+
+    # 2. HA state & Panorama status
+    ha_enabled = False
+    ha_state = "standalone"
+    ha_mode = "disabled"
+    ha_st, ha_xml = client.execute_op("show high-availability state")
+    if ha_st == 200 and ha_xml and not extract_panos_xml_error(ha_xml):
+        try:
+            ha_root = fromstring(ha_xml)
+            en_txt = (ha_root.findtext(".//enabled") or "").strip().lower()
+            ha_enabled = en_txt == "yes"
+            if ha_enabled:
+                ha_state = (
+                    ha_root.findtext(".//local-info/state")
+                    or ha_root.findtext(".//state")
+                    or "unknown"
+                ).strip().lower()
+                ha_mode = (ha_root.findtext(".//group/mode") or ha_root.findtext(".//mode") or "unknown").strip()
+        except ET.ParseError:
+            pass
+    profile["ha_enabled"] = ha_enabled
+    profile["ha_state"] = ha_state
+    if ha_enabled:
+        profile["ha_mode"] = ha_mode
+
+    pan_managed = False
+    pan_servers: List[str] = []
+    pan_st, pan_raw = client.execute_op("show panorama-status")
+    if pan_st == 200 and pan_raw and not extract_panos_xml_error(pan_raw):
+        try:
+            pan_root = fromstring(pan_raw)
+            for ent in pan_root.findall(".//entry"):
+                srv = (ent.findtext("server") or ent.attrib.get("name") or "").strip()
+                conn = (ent.findtext("connected") or "").strip().lower()
+                if srv and "not configured" not in srv.lower():
+                    pan_servers.append(f"{srv} ({'connected' if conn == 'yes' else conn or 'configured'})")
+                    pan_managed = True
+            if not pan_managed:
+                res_txt = (pan_root.findtext(".//result") or "").strip()
+                for line in res_txt.splitlines():
+                    if "panorama server" in line.lower() and "not configured" not in line.lower():
+                        pan_servers.append(line.split(":", 1)[-1].strip())
+                        pan_managed = True
+        except ET.ParseError:
+            for line in pan_raw.splitlines():
+                if "panorama server" in line.lower() and "not configured" not in line.lower():
+                    pan_servers.append(line.split(":", 1)[-1].strip())
+                    pan_managed = True
+    profile["panorama_managed"] = "yes" if pan_managed else "no"
+    if pan_servers:
+        profile["panorama_servers"] = pan_servers[:4]
+    if pan_managed:
+        profile["panorama_note"] = (
+            "Active rules may reside in Panorama pre-rulebase/post-rulebase; local set edits can be overridden"
+        )
+
+    # 3. Pending uncommitted candidate changes
+    pending_changes = False
+    change_summary: List[str] = []
+    chg_st, chg_raw = client.execute_op("<show><config><list><changes/></list></config></show>")
+    if chg_st == 200 and chg_raw and not extract_panos_xml_error(chg_raw):
+        try:
+            chg_root = fromstring(chg_raw)
+            entries = chg_root.findall(".//entry")
+            if entries:
+                pending_changes = True
+                for ent in entries[:5]:
+                    xp = (ent.findtext("xpath") or ent.findtext("description") or ET.tostring(ent, encoding="unicode")).strip()
+                    change_summary.append(xp[:120])
+            else:
+                res_txt = "".join(chg_root.itertext()).strip()
+                if res_txt and "no changes" not in res_txt.lower():
+                    lines = [ln.strip() for ln in res_txt.splitlines() if ln.strip()]
+                    if lines:
+                        pending_changes = True
+                        change_summary = [ln[:120] for ln in lines[:5]]
+        except ET.ParseError:
+            if "no changes" not in chg_raw.lower() and chg_raw.strip():
+                pending_changes = True
+                change_summary = [ln.strip()[:120] for ln in chg_raw.splitlines() if ln.strip()][:5]
+
+    profile["pending_uncommitted_changes"] = "yes" if pending_changes else "no"
+    if change_summary:
+        profile["pending_change_summary"] = change_summary
+
+    # 4. Optional license summary
+    if include_licenses:
+        active_cnt = 0
+        expired_features: List[str] = []
+        lic_st, lic_xml = client.execute_op("request license info")
+        if lic_st == 200 and lic_xml and not extract_panos_xml_error(lic_xml):
+            try:
+                lic_root = fromstring(lic_xml)
+                for ent in lic_root.findall(".//licenses/entry"):
+                    feat = (ent.findtext("feature") or ent.attrib.get("name") or "unknown").strip()
+                    exp_flag = (ent.findtext("expired") or "").strip().lower()
+                    exp_date = (ent.findtext("expires") or "").strip()
+                    if exp_flag == "yes":
+                        expired_features.append(f"{feat} ({exp_date})" if exp_date else feat)
+                    else:
+                        active_cnt += 1
+            except ET.ParseError:
+                pass
+        profile["licenses_summary"] = {
+            "active_count": active_cnt,
+            "expired_count": len(expired_features),
+            "expired_features": expired_features[:15],
+        }
+
+    rendered = yaml.safe_dump({"device_profile": profile}, sort_keys=False)
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE[cache_key] = {
+            "ts": now_ts,
+            "include_licenses": bool(include_licenses),
+            "yaml": rendered,
+        }
+    return rendered
 
 
 def get_device_inventory(target_device: Optional[str] = None) -> str:

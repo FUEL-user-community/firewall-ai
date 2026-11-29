@@ -29,6 +29,7 @@ from core.safety.policy_engine import PolicyEngine, PolicyViolationError
         "ping count 99999 host 1.1.1.1",
         "ping count 0 host 1.1.1.1",
         "ping size 65000 host 1.1.1.1",
+        "<show><interface><hardware/></interface></show>",
     ],
 )
 def test_command_filter_blocks_dangerous_commands(cmd: str) -> None:
@@ -49,6 +50,7 @@ def test_command_filter_blocks_write_ops_even_under_read_write() -> None:
         "show config list changes",
         "<show><config><diff/></config></show>",
         "<show><config><list><changes/></list></config></show>",
+        "<show><interface>hardware</interface></show>",
         "ping count 3 size 64 host 1.1.1.1",
         "test security-policy-match source 10.0.0.1 destination 1.1.1.1 protocol 6 destination-port 443",
     ],
@@ -96,6 +98,19 @@ def test_circuit_breaker_trips_on_period2_and_period3_cycles() -> None:
     cb3.track_tool("t2", {"a": 2})
     with pytest.raises(CircuitBreakerError):
         cb3.track_tool("t3", {"a": 3})
+
+
+def test_circuit_breaker_trips_on_consecutive_failures_and_resets_on_success() -> None:
+    cb = CircuitBreaker(max_steps=40, max_loops=4, max_consecutive_failures=3)
+    cb.track_outcome("failed")
+    cb.track_outcome("blocked")
+    cb.track_outcome("success")
+    assert cb.consecutive_failures == 0
+
+    cb.track_outcome("failed")
+    cb.track_outcome("blocked")
+    with pytest.raises(CircuitBreakerError, match="FAILURE SPIRAL"):
+        cb.track_outcome("failed")
 
 
 def test_scrubber_and_seal_runtime_secrets(monkeypatch, tmp_path) -> None:

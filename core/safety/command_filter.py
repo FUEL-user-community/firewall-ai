@@ -51,7 +51,7 @@ class CommandFilter:
     # Read-only XML queries required where `panos.string_to_xml` cannot express PAN-OS table syntax.
     ALLOWED_XML_EXACT = (
         "<show><interface>all</interface></show>",
-        "<show><interface><hardware/></interface></show>",
+        "<show><interface>hardware</interface></show>",
         "<show><arp><entry name='all'/></arp></show>",
         "<show><mac>all</mac></show>",
         "<show><config><diff/></config></show>",

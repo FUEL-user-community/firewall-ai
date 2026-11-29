@@ -80,19 +80,26 @@ def execute_report_discovery(target_device: Optional[str] = None) -> str:
     client = _get_pool().get_client(target_device)
     log_output = ["--- PREDEFINED REPORT DISCOVERY ---"]
 
-    try:
-        status, result = client.execute_report("top-applications")
-    except Exception as exc:
-        return f"Discovery Failed: Predefined report probe failed ({str(exc)[:120]})."
+    status, result = 500, ""
+    probe_ok = False
+    for probe_name in ("top-app-summary", "top-applications", "bandwidth-trend"):
+        try:
+            status, result = client.execute_report(probe_name)
+        except Exception as exc:
+            status, result = 500, str(exc)
+            continue
+        res_str = result or ""
+        if (
+            status == 200
+            and res_str.strip()
+            and "Illegal value" not in res_str
+            and "Invalid" not in res_str
+            and not re.search(r'status=[\'"]error[\'"]', res_str[:200], re.IGNORECASE)
+        ):
+            probe_ok = True
+            break
 
-    res_str = result or ""
-    if (
-        status != 200
-        or not res_str.strip()
-        or "Illegal value" in res_str
-        or "Invalid" in res_str
-        or re.search(r'status=[\'"]error[\'"]', res_str[:200], re.IGNORECASE)
-    ):
+    if not probe_ok:
         return "Discovery Failed: Predefined report engine unavailable or disabled on this appliance."
 
     for report in standard_reports:
@@ -135,7 +142,7 @@ def execute_live_app_analytics(target_device: Optional[str] = None) -> str:
             count_note = f"{active_cnt} (>2,000 limit)" if active_cnt > 2000 else "unknown count"
             return (
                 f"HITL DENIED: Active session count is {count_note} and operator rejected unbounded dump. "
-                "Use 'app_stats' or filtered log queries instead."
+                "Use 'app_telemetry' or filtered log queries instead."
             )
 
     try:

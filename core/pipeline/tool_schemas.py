@@ -88,6 +88,7 @@ class TestPacketWalkArgs(BaseModel):
 
 class GetLiveConfigArgs(BaseModel):
     xpath: str
+    scope: str = "running"
     target_device: Optional[str] = None
 
     @field_validator("xpath")
@@ -96,6 +97,14 @@ class GetLiveConfigArgs(BaseModel):
         if not v.startswith("/"):
             raise ValueError(f"xpath must start with '/', got: '{v}'")
         return v
+
+    @field_validator("scope")
+    @classmethod
+    def validate_scope(cls, v: str) -> str:
+        clean = (v or "running").strip().lower()
+        if clean not in ("running", "candidate"):
+            raise ValueError(f"Invalid scope '{v}'. Must be 'running' or 'candidate'.")
+        return clean
 
 
 class ExecuteLogQueryArgs(BaseModel):

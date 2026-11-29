@@ -176,3 +176,12 @@ def test_run_models_list_prints_available_models_without_leaking_key(monkeypatch
     assert "gemini-3.6-flash" in out
     assert "embedding-001" not in out
     assert fake_secret not in out
+
+
+def test_parse_effort_prefix() -> None:
+    from core.cli.meta_commands import parse_effort_prefix
+
+    assert parse_effort_prefix("deep check health") == ("deep", "check health")
+    assert parse_effort_prefix("QUICK show arp") == ("quick", "show arp")
+    assert parse_effort_prefix("check health against rules") == ("default", "check health against rules")
+    assert parse_effort_prefix("deep") == ("default", "deep")

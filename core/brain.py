@@ -17,17 +17,20 @@ from typing import Any, Callable, Dict, List, Optional
 import uuid
 
 from core.integrations.secrets import get_secret
-from core.pipeline.genai_compat import _GenaiV2CompatModel
+from core.pipeline.genai_compat import _GenaiV2CompatModel, make_function_response_part
 from core.pipeline.model_config import (
     MAX_TURNS,
     classify_mode,
     get_gemini_model,
     get_generation_config,
+    get_max_steps,
+    get_max_turns,
     get_thinking_level,
     validate_model_id,
 )
 from core.pipeline.prompt_assembler import (
-    CIRCUIT_BREAKER_REFLECTION_PROMPT,
+    EMERGENCY_WRAPUP_DIRECTIVE,
+    build_circuit_breaker_reflection_prompt,
     build_fleet_context,
     build_reality_prompt,
     get_ceiling_directive,
@@ -71,6 +74,7 @@ class InvestigationState:
     user_query: str = ""
     ssh_context: Optional[str] = None
     target_device: Optional[str] = None
+    max_turns: int = MAX_TURNS
 
     def emit(self, msg: str) -> None:
         if self.status_callback:
@@ -140,8 +144,8 @@ class CoreBrain:
             logger.info(f"[BRAIN] Model initialized: {active_model_name} ({len(self.tools)} tools, safety={safety_level})")
 
         self.license_context = (
-            "License Status: UNVERIFIED (Do NOT assume Threat/WildFire/URL subscriptions "
-            "are active without live receipt; check 'license_info' when material)."
+            "Subscriptions: unverified this session (use get_device_profile(include_licenses=True) for audits, "
+            "or license_info for a single lookup, before assuming Threat/WildFire/URL enforcement)."
         )
         self.policy = PolicyEngine()
         self.hitl = get_hitl_provider()
@@ -157,11 +161,14 @@ class CoreBrain:
         set_hitl_provider(provider)
 
     def reset_resident_session(self) -> None:
+        from core.panos.posture import clear_device_profile_cache
+
         with self._memory_lock:
             self._resident_memory.clear()
             facts = getattr(self, "_session_facts", None)
             if isinstance(facts, dict):
                 facts.clear()
+        clear_device_profile_cache()
         logger.info("[RESIDENT] Session memory cleared.")
 
     def get_resident_memory_snapshot(self) -> List[Dict[str, Any]]:
@@ -176,15 +183,19 @@ class CoreBrain:
         lines = ["<resident_session_memory>"]
         for idx, turn_rec in enumerate(items, 1):
             tools_used = ", ".join(turn_rec.get("tools", [])) or "none"
+            reply_txt = str(turn_rec.get("reply", "") or "")
+            if idx <= len(items) - 2 and len(reply_txt) > 1200:
+                reply_txt = reply_txt[:1197] + "..."
             lines.append(
                 f"[Exchange {idx}]\n"
                 f"Operator: {turn_rec.get('operator', '')}\n"
                 f"Tools Executed: {tools_used}\n"
-                f"Your Prior Response: {turn_rec.get('reply', '')}"
+                f"Your Prior Response: {reply_txt}"
             )
         lines.append("</resident_session_memory>")
         lines.append(
             "[Static device facts in <peripheral_device_state> do not need re-polling unless a commit occurred; "
+            "if the operator asks only to rewrite, reformat, or clarify your prior response above, answer directly without re-running tools; "
             "volatile runtime state (sessions, counters, logs, BGP/VPN) should be re-checked whenever relevant.]"
         )
         return "\n\n".join(lines)
@@ -205,13 +216,33 @@ class CoreBrain:
             if not raw:
                 continue
 
-            if m := re.search(r"(?:sw-version|version)\s*:\s*['\"]?([0-9]+\.[0-9]+[^\s'\"]*)", raw, re.IGNORECASE):
+            if m := re.search(r"(?:sw-version|sw_version|version)\s*:\s*['\"]?([0-9]+\.[0-9]+[^\s'\"]*)", raw, re.IGNORECASE):
                 updates["sw_version"] = m.group(1)
+            if m := re.search(r"\bmodel\s*:\s*['\"]?([A-Za-z0-9._-]+)", raw, re.IGNORECASE):
+                updates["model"] = m.group(1).strip()
+            if tool_name == "license_info":
+                updates["licenses_verified"] = "yes"
+            if tool_name == "get_device_profile":
+                args = rec.get("args") or {}
+                if args.get("include_licenses") or re.search(r"^\s*licenses\s*:", raw, re.MULTILINE | re.IGNORECASE):
+                    updates["licenses_verified"] = "yes"
+                if m := re.search(r"status\s*:\s*['\"]?([^\n'\"]{3,48})", raw, re.IGNORECASE):
+                    updates["eol_status"] = m.group(1).strip()
+                if m := re.search(r"\bpanorama_managed\s*:\s*['\"]?(yes|no)\b", raw, re.IGNORECASE):
+                    updates["panorama_managed"] = m.group(1).lower()
+                if m := re.search(r"\bmulti_vsys\s*:\s*['\"]?(on|off|yes|no)\b", raw, re.IGNORECASE):
+                    updates["multi_vsys"] = m.group(1).lower()
+                if m := re.search(r"\bpending_uncommitted_changes\s*:\s*['\"]?(yes|no)\b", raw, re.IGNORECASE):
+                    updates["pending_uncommitted_changes"] = m.group(1).lower()
             if m := re.search(r"\buptime\s*:\s*['\"]?([^\n'\"]{3,48})", raw, re.IGNORECASE):
                 updates["uptime"] = m.group(1).strip()
-            if tool_name.startswith("ha_") or tool_name in ("get_telemetry_snapshot", "execute_operational_command"):
+            if tool_name.startswith("ha_") or tool_name in (
+                "get_telemetry_snapshot",
+                "get_device_profile",
+                "execute_operational_command",
+            ):
                 if m := re.search(
-                    r"(?:ha_role|local_state|state)\s*:\s*['\"]?(active|passive|suspended|non-functional)\b",
+                    r"(?:ha_role|ha_state|local_state|state)\s*:\s*['\"]?(active|passive|standalone|suspended|non-functional)\b",
                     raw,
                     re.IGNORECASE,
                 ):
@@ -264,10 +295,10 @@ class CoreBrain:
         return "\n".join(lines)
 
     def _record_resident_turn(self, query: str, receipts: list, reply: str) -> None:
-        tool_summaries = [f"{r.get('tool', 'unknown')}:{r.get('status', 'ok')}" for r in (receipts or [])[:12]]
+        tool_summaries = [f"{r.get('tool', 'unknown')}:{r.get('status', 'ok')}" for r in (receipts or [])[:40]]
         clean_reply = (reply or "").strip()
-        if len(clean_reply) > 1200:
-            clean_reply = clean_reply[:1197] + "..."
+        if len(clean_reply) > 4000:
+            clean_reply = clean_reply[:3997] + "..."
         with self._memory_lock:
             self._resident_memory.append({
                 "operator": (query or "").strip()[:400],
@@ -288,7 +319,9 @@ class CoreBrain:
         ssh_context: Optional[str] = None,
     ) -> InvestigationState:
         trace_id = str(uuid.uuid4())[:DEFAULT_TRACE_ID_LEN]
-        circuit_breaker = CircuitBreaker(max_steps=30, max_loops=4)
+        max_steps = get_max_steps()
+        max_turns = get_max_turns()
+        circuit_breaker = CircuitBreaker(max_steps=max_steps, max_loops=4, max_consecutive_failures=12)
         resolved_device = resolve_target_device(user_query, target_device)
         all_tools = self.tools or self.keeper.get_tools()
         manifest_str = ", ".join(t.__name__ for t in all_tools)
@@ -303,7 +336,7 @@ class CoreBrain:
 
         effective_mode = target_mode or "default"
         mode = classify_mode(user_query, target_mode=effective_mode)
-        thinking_level = get_thinking_level(mode)
+        thinking_level = get_thinking_level(mode, model_name=getattr(self, "model_name", None))
         base_config = get_generation_config(target_mode=effective_mode)
         if temperature is not None:
             base_config.temperature = temperature
@@ -322,15 +355,22 @@ class CoreBrain:
             user_query=user_query,
             ssh_context=(ssh_context or "").strip() or None,
             target_device=resolved_device,
+            max_turns=max_turns,
         )
         state.emit(f"Connecting to firewall -- {mode} mode...")
         return state
 
     def _build_reality_prompt(self, state: InvestigationState) -> str:
+        dev_key = (state.target_device or "default").strip() or "default"
+        facts_map = getattr(self, "_session_facts", None)
+        licenses_verified = False
+        if isinstance(facts_map, dict):
+            with self._memory_lock:
+                licenses_verified = (facts_map.get(dev_key) or {}).get("licenses_verified") == "yes"
         prompt = build_reality_prompt(
             manifest_str=state.manifest_str,
             fleet_context=build_fleet_context(),
-            license_context=self.license_context,
+            license_context="" if licenses_verified else self.license_context,
             thinking_level=state.thinking_level,
         )
         if state.target_device:
@@ -386,8 +426,14 @@ class CoreBrain:
             logger.exception(f"[{state.trace_id}] Initial investigation turn failed: {exc}")
             return None, "An internal error occurred during initial investigation. Run with --verbose for details."
 
-    def _process_turn_parts(self, response: Any, state: InvestigationState, turn: int) -> TurnPartsResult:
-        result = TurnPartsResult()
+    def _process_turn_parts(
+        self,
+        response: Any,
+        state: InvestigationState,
+        turn: int,
+        turn_result: Optional[TurnPartsResult] = None,
+    ) -> TurnPartsResult:
+        result = turn_result if turn_result is not None else TurnPartsResult()
         try:
             parts = response.parts
         except (ValueError, AttributeError) as part_err:
@@ -431,6 +477,8 @@ class CoreBrain:
                     "blocked_by": exec_result.blocked_by,
                     "raw_output": exec_result.raw_output or "",
                 })
+                if hasattr(state.circuit_breaker, "track_outcome"):
+                    state.circuit_breaker.track_outcome(exec_result.status)
 
         return result
 
@@ -446,12 +494,12 @@ class CoreBrain:
         state.emit(f"Analyzing {tool_names_str}...")
 
         message_payload = list(turn_result.tool_parts)
-        ceiling_directive = get_ceiling_directive(len(state.receipts))
-        if not ceiling_directive and turn >= MAX_TURNS - 2:
-            ceiling_directive = (
-                f"\n\n[SYSTEM: INVESTIGATION CEILING REACHED (Turn {turn + 1} of {MAX_TURNS})]\n"
-                "Do NOT execute any further tool calls. Synthesize your final answer NOW."
-            )
+        ceiling_directive = get_ceiling_directive(
+            len(state.receipts),
+            max_steps=state.circuit_breaker.max_steps,
+        )
+        if not ceiling_directive and turn >= max(1, state.max_turns - 2):
+            ceiling_directive = EMERGENCY_WRAPUP_DIRECTIVE
 
         disable_tools = bool(ceiling_directive)
         if ceiling_directive:
@@ -464,7 +512,7 @@ class CoreBrain:
 
     def _finalize_investigation(self, response: Any, state: InvestigationState) -> str:
         state.emit("Finalizing response...")
-        final_text = self.synthesizer.synthesize_final(response, state.trace_id)
+        final_text = self.synthesizer.synthesize_final(response, state.trace_id, receipts=state.receipts)
         self._update_session_facts(state.target_device, state.receipts)
         self._record_resident_turn(state.user_query, state.receipts, final_text)
         return final_text
@@ -522,13 +570,14 @@ class CoreBrain:
         if err:
             return _wrap_return(err)
 
-        for turn in range(MAX_TURNS):
+        for turn in range(state.max_turns):
             if state.is_aborted():
                 return _wrap_return("[ABORTED] Cancelled by operator (Ctrl+C).")
 
             state.prev_turn_tools = []
+            turn_result = TurnPartsResult()
             try:
-                turn_result = self._process_turn_parts(response, state, turn)
+                self._process_turn_parts(response, state, turn, turn_result=turn_result)
 
                 if state.is_aborted():
                     return _wrap_return("[ABORTED] Cancelled by operator (Ctrl+C).")
@@ -539,8 +588,17 @@ class CoreBrain:
             except CircuitBreakerError as cbe:
                 logger.error(f"[{state.trace_id}] Circuit Breaker tripped at turn {turn + 1}: {cbe}")
                 try:
+                    all_fcs = [
+                        p.function_call
+                        for p in (getattr(response, "parts", None) or [])
+                        if getattr(p, "function_call", None)
+                    ]
+                    reflection_payload: List[Any] = list(turn_result.tool_parts)
+                    for fc in all_fcs[len(turn_result.tool_parts):]:
+                        reflection_payload.append(make_function_response_part(fc.name, f"[HALTED] {cbe}"))
+                    reflection_payload.append(build_circuit_breaker_reflection_prompt(str(cbe)))
                     partial = self._execute_with_quota_retry(
-                        lambda: chat.send_message(CIRCUIT_BREAKER_REFLECTION_PROMPT, disable_tools=True),
+                        lambda rp=reflection_payload: chat.send_message(rp, disable_tools=True),
                         operation_name="circuit break reflection",
                     )
                     return _wrap_return(f"[HALTED] Investigation halted by Safety Governor\n\n{partial.text}")
@@ -558,4 +616,4 @@ class CoreBrain:
                     return _wrap_return(self._finalize_investigation(response, state))
             except Exception as txt_err:
                 logger.debug(f"[{state.trace_id}] Fallback response text check skipped: {txt_err}")
-        return _wrap_return(f"[TIMEOUT] Maximum turns ({MAX_TURNS}) reached.")
+        return _wrap_return(f"[TIMEOUT] Maximum turns ({state.max_turns}) reached.")

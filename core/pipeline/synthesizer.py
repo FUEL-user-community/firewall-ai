@@ -4,8 +4,11 @@ Final response extraction and prompt-wrapper stripping.
 
 import logging
 import re
+from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+_STEP_CITE_RE = re.compile(r"\[Step\s+(\d+)\]", re.IGNORECASE)
 
 
 def strip_prompt_echo(text: str) -> str:
@@ -22,10 +25,92 @@ def strip_prompt_echo(text: str) -> str:
     return out.strip()
 
 
+def audit_grounded_response(text: str, receipts: Optional[list] = None) -> str:
+    """
+    Deterministic zero-cost grounding & safety check on final markdown:
+    1. Flag out-of-range or non-success `[Step N]` citations.
+    2. Warn if `permitted-ip` is advised without active admin session inspection (`show admins` / `deviceconfig/system`).
+    3. Clarify when `get_live_config` ran without commit-state or running-policy verification.
+    """
+    if not text or not receipts:
+        return text
+
+    notes = []
+    max_step = len(receipts)
+
+    bad_steps = []
+    seen_steps = set()
+    for m in _STEP_CITE_RE.finditer(text):
+        idx = int(m.group(1))
+        if idx in seen_steps:
+            continue
+        seen_steps.add(idx)
+        if idx < 1 or idx > max_step:
+            bad_steps.append(f"Step {idx} (out of range 1..{max_step})")
+        else:
+            st = str(receipts[idx - 1].get("status") or "").lower()
+            if st not in ("success", "partial"):
+                bad_steps.append(f"Step {idx} ({st or 'non-success'})")
+    if bad_steps:
+        notes.append(f"> [Verification Note] Unverified citation(s): {', '.join(bad_steps)}.")
+
+    success_recs = [r for r in receipts if str(r.get("status") or "").lower() in ("success", "partial")]
+
+    if "permitted-ip" in text.lower():
+        has_admin_check = False
+        for r in success_recs:
+            tname = str(r.get("tool") or "").lower()
+            args = r.get("args") or {}
+            if tname == "admin_sessions":
+                has_admin_check = True
+                break
+            if tname == "execute_operational_command":
+                cmd_val = str(args.get("cmd") or args.get("command") or "").lower()
+                if "show admins" in cmd_val:
+                    has_admin_check = True
+                    break
+            if tname == "get_live_config" and "deviceconfig/system" in str(args.get("xpath") or "").lower():
+                has_admin_check = True
+                break
+        if not has_admin_check:
+            notes.append(
+                "> [Safety Check] Run `show admins` before committing `permitted-ip` "
+                "changes so active SSH/API management `/32` sessions are not locked out."
+            )
+
+    used_candidate_cfg = any(
+        str(r.get("tool") or "").lower() == "get_live_config"
+        and str((r.get("args") or {}).get("scope") or "running").strip().lower() == "candidate"
+        for r in success_recs
+    )
+    if used_candidate_cfg:
+        verified_state = False
+        for r in success_recs:
+            tname = str(r.get("tool") or "").lower()
+            args = r.get("args") or {}
+            if tname in ("get_device_profile", "config_diff", "config_list_changes") or tname.startswith("test_"):
+                verified_state = True
+                break
+            if tname == "execute_operational_command":
+                cmd_val = str(args.get("cmd") or args.get("command") or "").lower()
+                if "config" in cmd_val and ("diff" in cmd_val or "changes" in cmd_val):
+                    verified_state = True
+                    break
+        if not verified_state:
+            notes.append(
+                "> [Verification Note] `get_live_config` queried `scope='candidate'`; "
+                "commit state vs. running config was not checked (`show config list changes` / `test_*`)."
+            )
+
+    if not notes:
+        return text
+    return text.rstrip() + "\n\n" + "\n".join(notes)
+
+
 class ResponseSynthesizer:
     """Extracts and cleans visible answer prose from Gemini responses."""
 
-    def synthesize_final(self, response, trace_id: str) -> str:
+    def synthesize_final(self, response, trace_id: str, receipts: Optional[list] = None) -> str:
         """Extract visible response text, handling blocked or empty model replies cleanly."""
         try:
             parts = getattr(response, "parts", None)
@@ -51,6 +136,7 @@ class ResponseSynthesizer:
                     "**Status:** Interrupted (Empty Response)\n\n"
                     "**Observation:** The model completed without visible prose. Inspect the tool receipts above."
                 )
+            final_text = audit_grounded_response(final_text, receipts=receipts)
             logger.info(f"[{trace_id}] Investigation complete.")
             return final_text
         except Exception as exc:

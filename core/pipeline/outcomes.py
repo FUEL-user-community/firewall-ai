@@ -1,7 +1,7 @@
 """
 Outcome classification — single source of truth for tool execution status.
 
-Labels every tool receipt (`success`, `failed`, `blocked`) using normalized prefixes
+Labels every tool receipt (`success`, `partial`, `failed`, `blocked`) using normalized prefixes
 and XML/JSON error checks so empty or error responses never masquerade as success.
 """
 
@@ -56,7 +56,7 @@ def _is_single_body_failed(body: str) -> bool:
 
 
 def classify_outcome(raw_output: str, blocked_by: str = "") -> str:
-    """Return one of `'success'`, `'failed'`, or `'blocked'` for a tool receipt."""
+    """Return one of `'success'`, `'partial'`, `'failed'`, or `'blocked'` for a tool receipt."""
     if blocked_by:
         return "blocked"
     text = (raw_output or "").lstrip()
@@ -72,9 +72,13 @@ def classify_outcome(raw_output: str, blocked_by: str = "") -> str:
         return "failed"
     if text.startswith("--- CMD:"):
         blocks = [blk for blk in re.split(r"(?m)^--- CMD: ", text) if blk.strip()]
-        if blocks and all(
-            "(FAILED) ---" in blk.partition("\n")[0] or _is_single_body_failed(blk.partition("\n")[2])
-            for blk in blocks
-        ):
-            return "failed"
+        if blocks:
+            failed_flags = [
+                "(FAILED) ---" in blk.partition("\n")[0] or _is_single_body_failed(blk.partition("\n")[2])
+                for blk in blocks
+            ]
+            if all(failed_flags):
+                return "failed"
+            if any(failed_flags):
+                return "partial"
     return "success"
