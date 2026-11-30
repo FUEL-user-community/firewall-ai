@@ -354,17 +354,19 @@ _SIGNAL_BADGE_MAP = {
     "≠": f"{C_RED}≠{C_RESET}",
 }
 _SIGNAL_BADGE_RE = re.compile(r"\[CRIT\]|\[WARN\]|\[INFO\]|[⚠≠]")
+_ITALIC_MD_RE = re.compile(r"(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)")
 
 
 def _format_inline_md(line: str) -> str:
-    # Split around inline code spans so badges inside backticks remain pure cyan without nested resets.
-    chunks = re.split(r"(`[^`\n]+`)", line)
-    for i in range(0, len(chunks), 2):
-        seg = _SIGNAL_BADGE_RE.sub(lambda m: _SIGNAL_BADGE_MAP[m.group(0)], chunks[i])
-        chunks[i] = re.sub(r"\*\*([^*\n]+)\*\*", rf"{C_BOLD}\1{C_RESET}", seg)
-    for i in range(1, len(chunks), 2):
-        chunks[i] = f"{C_CYAN}{chunks[i][1:-1]}{C_RESET}"
-    return "".join(chunks)
+    # Stash inline code spans first so badges stay pure cyan and bold/italic spans can wrap code spans cleanly.
+    code_spans: List[str] = []
+    tmp = re.sub(r"`([^`\n]+)`", lambda m: code_spans.append(m.group(1)) or f"\x00NEO_C{len(code_spans) - 1}\x00", line)
+    tmp = _SIGNAL_BADGE_RE.sub(lambda m: _SIGNAL_BADGE_MAP[m.group(0)], tmp)
+    tmp = re.sub(r"\*\*([^*\n]+)\*\*", rf"{C_BOLD}\1{C_RESET}", tmp)
+    tmp = _ITALIC_MD_RE.sub(rf"{C_DIM}\1{C_RESET}", tmp)
+    if code_spans:
+        tmp = re.sub(r"\x00NEO_C(\d+)\x00", lambda m: f"{C_CYAN}{code_spans[int(m.group(1))]}{C_RESET}", tmp)
+    return tmp
 
 
 def _split_md_table_row(line: str) -> Optional[List[str]]:
@@ -412,7 +414,8 @@ def _render_md_table(table_lines: List[str]) -> List[str]:
 
 
 def _format_inline_md_plain(line: str) -> str:
-    return re.sub(r"\*\*([^*\n]+)\*\*|`([^`\n]+)`", lambda m: m.group(1) or m.group(2) or "", line)
+    stripped = re.sub(r"\*\*([^*\n]+)\*\*|`([^`\n]+)`", lambda m: m.group(1) or m.group(2) or "", line)
+    return _ITALIC_MD_RE.sub(r"\1", stripped)
 
 
 def render_markdown_ansi(text: str) -> str:

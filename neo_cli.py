@@ -88,7 +88,7 @@ def _rl_prompt(prompt_str: str) -> str:
 
 
 def _sync_readline_size() -> None:
-    """Ask GNU `readline` to re-read terminal dimensions so column wrapping stays aligned."""
+    """Update GNU `readline` dimensions silently (`rl_set_screen_size`) without triggering `rl_redisplay()`."""
     if os.name != "posix":
         return
     rl = sys.modules.get("readline")
@@ -96,8 +96,9 @@ def _sync_readline_size() -> None:
     if not rl_file:
         return
     try:
-        ctypes.CDLL(rl_file).rl_resize_terminal()
-    except (OSError, AttributeError):
+        ts = os.get_terminal_size(sys.stdin.fileno())
+        ctypes.CDLL(rl_file).rl_set_screen_size(int(ts.lines), int(ts.columns))
+    except (OSError, ValueError, AttributeError):
         logger.debug("[CLI] Skipping readline terminal resize sync.")
 
 

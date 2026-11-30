@@ -628,3 +628,9 @@ def test_w5_ssh_validation_meta_dispatch_vt100_and_pty_pager(monkeypatch, tmp_pa
     assert f"{parsers.C_YELLOW}⚠{parsers.C_RESET}" in sig_rendered
     assert f"{parsers.C_RED}≠{parsers.C_RESET}" in sig_rendered
     assert f"{parsers.C_CYAN}[CRIT]{parsers.C_RESET}" in sig_rendered
+
+    bold_code = parsers.render_markdown_ansi("- **`vWire danger` (e1/4↔e1/5)**\n*Zero-rate drops:*\ntest * a * b")
+    assert "**" not in bold_code
+    assert "*Zero-rate" not in bold_code
+    assert f"{parsers.C_DIM}Zero-rate drops:{parsers.C_RESET}" in bold_code
+    assert "test * a * b" in parsers.strip_ansi(bold_code)
