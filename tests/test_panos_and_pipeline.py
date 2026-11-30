@@ -1178,3 +1178,50 @@ def test_counter_delta_mounted_and_usage_accumulated(monkeypatch) -> None:
     )
     trunc_out = ResponseSynthesizer().synthesize_final(trunc_resp, trace_id="trunc1", receipts=[])
     assert "> [Truncated]" in trunc_out
+
+
+def test_compact_log_and_session_payloads(monkeypatch) -> None:
+    import yaml
+    from core.panos.logs import compact_log_or_session_xml
+
+    log_xml = (
+        "<response status='success'><result><log><logs count='2'>"
+        "<entry><time_generated>2026/11/29 10:00:00</time_generated>"
+        "<receive_time>2026/11/29 10:00:01</receive_time>"
+        "<dg_hier_level_1>0</dg_hier_level_1><serial>00112233</serial>"
+        "<imei></imei><tunnelid>0</tunnelid>"
+        "<src>192.168.1.20</src><dst>192.168.50.53</dst><dport>53</dport>"
+        "<from>inside</from><to>dmz</to><app>dns-base</app>"
+        "<rule>interzone-default</rule><action>allow</action>"
+        "<pkts_received>0</pkts_received><flag-nat>no</flag-nat>"
+        "<session_end_reason>aged-out</session_end_reason><srcuser>alice</srcuser></entry>"
+        "<entry><time_generated>2026/11/29 10:00:02</time_generated>"
+        "<src>192.168.1.20</src><dst>192.168.50.53</dst><dport>53</dport>"
+        "<from>inside</from><to>dmz</to><app>dns-base</app>"
+        "<rule>interzone-default</rule><action>allow</action></entry>"
+        "</logs></log></result></response>"
+    )
+    compact_doc = yaml.safe_load(compact_log_or_session_xml(log_xml, kind="log", log_type="traffic"))
+    assert compact_doc["entry_count"] == 2
+    assert compact_doc["flow_rollup"] == ["2x [interzone-default] inside->dmz 192.168.1.20->192.168.50.53:53 app=dns-base (allow)"]
+    e0 = compact_doc["entries"][0]
+    assert "dg_hier_level_1" not in e0 and "serial" not in e0 and "imei" not in e0 and "tunnelid" not in e0 and "receive_time" not in e0
+    assert e0["pkts_received"] == "0" and e0["flag-nat"] == "no" and e0["session_end_reason"] == "aged-out" and e0["srcuser"] == "alice"
+
+    sess_xml = (
+        "<response status='success'><result>"
+        "<entry><idx>34045</idx><vsys_id>1</vsys_id><source>192.168.1.20</source><dst>1.1.1.1</dst>"
+        "<dport>443</dport><from>inside</from><to>outside</to><application>ssl</application>"
+        "<security-rule>egress-outside</security-rule><state>ACTIVE</state><nat>False</nat></entry>"
+        "</result></response>"
+    )
+    sess_doc = yaml.safe_load(compact_log_or_session_xml(sess_xml, kind="session"))
+    assert sess_doc["flow_rollup"] == ["1x [egress-outside] inside->outside 192.168.1.20->1.1.1.1:443 app=ssl (ACTIVE)"]
+    assert "vsys_id" not in sess_doc["entries"][0] and sess_doc["entries"][0]["nat"] == "False"
+
+    monkeypatch.setenv("NEO_COMPACT_PAYLOADS", "0")
+    raw_out = compact_log_or_session_xml(log_xml, kind="log", log_type="traffic")
+    assert "dg_hier_level_1" in raw_out
+    monkeypatch.delenv("NEO_COMPACT_PAYLOADS", raising=False)
+
+    assert "result" in compact_log_or_session_xml("<response status='success'><result/></response>", kind="session")

@@ -7,15 +7,90 @@ application aggregation (`show session analytics`) with >2,000-session HITL gati
 
 from collections import Counter
 import logging
+import os
 import re
-import xml.etree.ElementTree as ET
 from typing import Optional
+import xml.etree.ElementTree as ET
+import yaml
 
 from core.panos.client import PanOSClientPool, extract_panos_xml_error
 from core.safety.hitl import confirm_unbounded_session_dump
 from core.utils.xml_to_yaml import ToxicXmlSanitizer
 
 logger = logging.getLogger(__name__)
+
+_DROP_BOILERPLATE_KEYS = frozenset({
+    "dg_hier_level_1", "dg_hier_level_2", "dg_hier_level_3", "dg_hier_level_4",
+    "vsys_id", "vsys_name", "logset", "seqno", "serial", "device_name", "domain",
+    "parent_session_id", "parent_start_time", "tunnelid", "monitortag", "imei", "imsi",
+    "chunks", "flags", "high_res_timestamp", "log_forwarding_profile", "@logid",
+    "actionflags", "tpadding", "cpadding", "link_change_count", "sdwan_cluster",
+    "sdwan_device_type", "sdwan_cluster_type", "sdwan_site", "dynusergroup_name",
+})
+_KEEP_ZERO_SIGNAL_KEYS = frozenset({
+    "pkts_received", "bytes_received", "packets_received", "pkts_sent", "bytes_sent",
+    "packets_sent", "flag-nat", "nat", "action", "session_end_reason", "repeatcnt",
+    "rule", "security-rule", "app", "application", "src", "source", "dst", "dport",
+    "sport", "proto", "from", "to", "idx", "state", "xsource", "xdst", "xdport", "xsport",
+})
+_EMPTY_DEFAULT_VALS = frozenset({"", "0", "0.0.0.0", "::", "none", "n/a", "0000-00-00", "0x0"})
+
+
+def compact_log_or_session_xml(raw_xml: str, kind: str = "log", log_type: str = "") -> str:
+    """Prune zero-signal PAN-OS boilerplate fields and prepend a deterministic `flow_rollup`."""
+    sanitizer = ToxicXmlSanitizer()
+    if os.getenv("NEO_COMPACT_PAYLOADS", "1").strip() == "0":
+        return sanitizer.convert_string(raw_xml)
+    try:
+        parsed = sanitizer.parse_to_dict(raw_xml)
+    except Exception:
+        return sanitizer.convert_string(raw_xml)
+
+    res_node = (parsed.get("response") or {}).get("result") if isinstance(parsed, dict) else None
+    if not isinstance(res_node, dict):
+        return sanitizer.convert_string(raw_xml)
+
+    if kind == "log":
+        logs_node = (res_node.get("log") or {}).get("logs") or res_node.get("logs")
+        raw_entries = logs_node.get("entry") if isinstance(logs_node, dict) else None
+    else:
+        raw_entries = res_node.get("entry")
+
+    if isinstance(raw_entries, dict):
+        entries = [raw_entries]
+    elif isinstance(raw_entries, list) and all(isinstance(e, dict) for e in raw_entries):
+        entries = raw_entries
+    else:
+        return sanitizer.convert_string(raw_xml)
+    if not entries:
+        return sanitizer.convert_string(raw_xml)
+
+    pruned = []
+    for ent in entries:
+        has_tg = "time_generated" in ent
+        row = {}
+        for k, v in ent.items():
+            if k in _DROP_BOILERPLATE_KEYS or (k == "receive_time" and has_tg):
+                continue
+            if v is None or v == {} or v == []:
+                continue
+            if isinstance(v, str) and v.strip().lower() in _EMPTY_DEFAULT_VALS and k not in _KEEP_ZERO_SIGNAL_KEYS:
+                continue
+            row[k] = v
+        pruned.append(row)
+
+    out: dict = {"kind": kind, **({"log_type": log_type} if log_type else {}), "entry_count": len(pruned)}
+    if kind == "session" or (kind == "log" and log_type == "traffic"):
+        counts = Counter(
+            f"[{e.get('rule') or e.get('security-rule') or '-'}] "
+            f"{e.get('from') or '?'}->{e.get('to') or '?'} "
+            f"{e.get('src') or e.get('source') or '?'}->{e.get('dst') or '?'}:{e.get('dport') or '-'} "
+            f"app={e.get('app') or e.get('application') or '-'} ({e.get('action') or e.get('state') or '-'})"
+            for e in pruned
+        )
+        out["flow_rollup"] = [f"{cnt}x {sig}" for sig, cnt in counts.most_common(15)]
+    out["entries"] = pruned
+    return yaml.safe_dump(out, sort_keys=False, default_flow_style=False, width=120, allow_unicode=True)
 
 
 def _get_pool() -> PanOSClientPool:
@@ -45,7 +120,7 @@ def execute_log_query(
             xml_err = extract_panos_xml_error(result)
             if xml_err:
                 return f"Log Query Failed: {xml_err}"
-            return ToxicXmlSanitizer().convert_string(result)
+            return compact_log_or_session_xml(result, kind="log", log_type=clean_log_type)
         return f"Log Query Failed: {result[:200]}"
     except Exception as exc:
         logger.error(f"[Logs] Log query execution failed: {exc}", exc_info=True)

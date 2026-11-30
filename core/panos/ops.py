@@ -922,6 +922,7 @@ def execute_operational_command(cmd: str, target_device: Optional[str] = None) -
         return "ERROR: [execute_operational_command] Command cannot be empty."
 
     from core.panos.logs import (
+        compact_log_or_session_xml,
         execute_live_app_analytics,
         execute_log_query,
         execute_report_discovery,
@@ -995,6 +996,8 @@ def execute_operational_command(cmd: str, target_device: Optional[str] = None) -
             return f"ERROR: [execute_operational_command] PAN-OS error for '{effective_cmd}': {xml_err}"
 
         try:
+            if re.search(r"\bshow\s+session\s+all\b", cmd_lower):
+                return compact_log_or_session_xml(result, kind="session")
             return ToxicXmlSanitizer().convert_string(result)
         except Exception as conv_err:
             logger.error(f"XML->YAML conversion failed: {conv_err}")
