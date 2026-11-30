@@ -18,7 +18,11 @@ from typing import Any, Callable, Dict, List, Optional
 import uuid
 
 from core.integrations.secrets import get_secret
-from core.pipeline.genai_compat import _GenaiV2CompatModel, make_function_response_part
+from core.pipeline.genai_compat import (
+    _GenaiV2CompatModel,
+    _extract_usage_metadata,
+    make_function_response_part,
+)
 from core.pipeline.model_config import (
     MAX_TURNS,
     classify_mode,
@@ -99,6 +103,15 @@ class InvestigationState:
     sp3_overlay: Optional[str] = None
     target_device: Optional[str] = None
     max_turns: int = MAX_TURNS
+    started_at: float = field(default_factory=time.monotonic)
+    usage: Dict[str, int] = field(
+        default_factory=lambda: {
+            "input_tokens": 0,
+            "cached_tokens": 0,
+            "output_tokens": 0,
+            "thought_tokens": 0,
+        }
+    )
 
     def emit(self, msg: str) -> None:
         if self.status_callback:
@@ -109,6 +122,25 @@ class InvestigationState:
 
     def is_aborted(self) -> bool:
         return self.abort_event is not None and self.abort_event.is_set()
+
+
+def _accumulate_usage(state: InvestigationState, response: Any) -> None:
+    """Sum token counts from a normalized `_GenaiV2ResponseView` or raw `usage_metadata` response."""
+    if response is None:
+        return
+    raw_usage = getattr(response, "usage", None)
+    if isinstance(raw_usage, dict):
+        counts = raw_usage
+    elif getattr(response, "usage_metadata", None) is not None:
+        counts = _extract_usage_metadata(response)
+    else:
+        return
+    for key in ("input_tokens", "cached_tokens", "output_tokens", "thought_tokens"):
+        val = counts.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)) and val > 0:
+            state.usage[key] = state.usage.get(key, 0) + int(val)
 
 
 @dataclass
@@ -633,6 +665,8 @@ class CoreBrain:
                     "receipts": list(state.receipts),
                     "reasoning": list(state.investigation_trace),
                     "trace_id": state.trace_id,
+                    "duration_s": round(max(0.0, time.monotonic() - state.started_at), 2),
+                    "usage": dict(state.usage),
                 }
             return verdict_val
 
@@ -648,6 +682,7 @@ class CoreBrain:
         response, err = self._execute_initial_turn(chat, reality_check, state)
         if err:
             return _wrap_return(err)
+        _accumulate_usage(state, response)
 
         for turn in range(state.max_turns):
             if state.is_aborted():
@@ -663,6 +698,7 @@ class CoreBrain:
 
                 if turn_result.tool_parts:
                     response = self._step_tool_feedback(chat, turn_result, state, turn)
+                    _accumulate_usage(state, response)
                     continue
             except CircuitBreakerError as cbe:
                 logger.error(f"[{state.trace_id}] Circuit Breaker tripped at turn {turn + 1}: {cbe}")
@@ -682,6 +718,7 @@ class CoreBrain:
                         operation_name="circuit break reflection",
                         abort_event=state.abort_event,
                     )
+                    _accumulate_usage(state, partial)
                     partial_text = self.synthesizer.synthesize_final(partial, state.trace_id, receipts=state.receipts).strip()
                     has_verified = any(
                         str(r.get("status") or "").lower() in ("success", "partial")

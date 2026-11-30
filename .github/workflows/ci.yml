@@ -62,7 +62,7 @@ jobs:
 
           tk = ToolKeeper()
           tools = tk.get_tools()
-          expected = 14 + len(tk.commands)
-          assert len(tools) == expected == 67, f"Expected 67 tools (14+{len(tk.commands)}), got {len(tools)}"
+          expected = 15 + len(tk.commands)
+          assert len(tools) == expected == 68, f"Expected 68 tools (15+{len(tk.commands)}), got {len(tools)}"
           print(f"VERIFIED_OK ({len(py_files)} py files, {len(tools)} tools)")
           EOF

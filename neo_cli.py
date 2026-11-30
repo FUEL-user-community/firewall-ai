@@ -429,6 +429,8 @@ def execute_dual_plane_turn(
             turn_kw: Dict[str, Any] = {"target_device": target_device, "ssh_context": piped_ctx}
             if sp3_ctx:
                 turn_kw["sp3_overlay"] = sp3_ctx
+            if (state_box.get("runtime_meta") or {}).get("show_tools"):
+                turn_kw["show_tools"] = True
             state_box["last_result"] = _execute_brain_turn(brain, neo_cmd, **turn_kw)
         return raw_ssh_out
 
@@ -494,7 +496,7 @@ def execute_dual_plane_turn(
     res = res_holder.get("res")
     if isinstance(res, dict):
         state_box["last_result"] = res
-        _render_turn_output(res)
+        _render_turn_output(res, show_tools=bool((state_box.get("runtime_meta") or {}).get("show_tools")))
     elif res is not None:
         state_box["last_result"] = {"verdict": str(res), "receipts": [], "reasoning": [], "trace_id": ""}
         print(f"{C_GREEN}{C_BOLD}neo >{C_RESET} {res}\n")
@@ -506,6 +508,7 @@ def run_symbiotic_ssh(
     explicit_device: Optional[str] = None,
     thinking_override: Optional[str] = None,
     quiet: bool = False,
+    show_tools: bool = False,
 ) -> int:
     """Wrap OpenSSH in a POSIX PTY with inline `@`, `+ @`, and `| @` XML-API diagnostics."""
     if os.name != "posix":
@@ -591,6 +594,7 @@ def run_symbiotic_ssh(
             "target": target_disp,
             "purged_count": purged_count,
             "tls_unverified": tls_unverified,
+            "show_tools": bool(show_tools),
         },
     }
 
@@ -749,11 +753,16 @@ def run_symbiotic_ssh(
                                     symbiotic=True,
                                     target_device=resolved_dev,
                                 ):
+                                    inline_kw: Dict[str, Any] = {
+                                        "target_device": resolved_dev,
+                                        "ssh_context": _get_scrubbed_ring(),
+                                    }
+                                    if (state_box.get("runtime_meta") or {}).get("show_tools"):
+                                        inline_kw["show_tools"] = True
                                     state_box["last_result"] = _execute_brain_turn(
                                         brain,
                                         inline_cmd,
-                                        target_device=resolved_dev,
-                                        ssh_context=_get_scrubbed_ring(),
+                                        **inline_kw,
                                     )
                             except Exception as exc:
                                 print(f"\n{C_RED}[error] NEO query failed — SSH session preserved: {exc}{C_RESET}\n")
@@ -796,6 +805,7 @@ def run_repl(
     purged_count: int,
     target_device: Optional[str] = None,
     quiet: bool = False,
+    show_tools: bool = False,
 ) -> int:
     """Run interactive standalone diagnostic REPL over PAN-OS XML-API."""
     configure_readline_completion(brain, prefix="/")
@@ -808,6 +818,7 @@ def run_repl(
             "target": fw_label,
             "purged_count": purged_count,
             "tls_unverified": tls_unverified,
+            "show_tools": bool(show_tools),
         },
     }
 
@@ -837,7 +848,10 @@ def run_repl(
             ):
                 continue
 
-            state_box["last_result"] = _execute_brain_turn(brain, q, target_device=target_device)
+            repl_kw: Dict[str, Any] = {"target_device": target_device}
+            if (state_box.get("runtime_meta") or {}).get("show_tools"):
+                repl_kw["show_tools"] = True
+            state_box["last_result"] = _execute_brain_turn(brain, q, **repl_kw)
         except Exception as exc:
             print(f"\n{C_RED}[error] Turn failed: {exc}{C_RESET}\n")
 
@@ -870,6 +884,7 @@ def main() -> int:
     )
     parser.add_argument("-q", "--query", type=str, default=None, help="Execute a single query and exit")
     parser.add_argument("--quiet", action="store_true", help="Collapse startup banner to 1 compact line (or set NEO_QUIET=1)")
+    parser.add_argument("--show-tools", action="store_true", help="Print inline previews of tool outputs below receipt lines")
     parser.add_argument("--verbose", action="store_true", help="Show INFO-level internal pipeline logs")
     args = parser.parse_args()
 
@@ -901,17 +916,33 @@ def main() -> int:
                 return rc_init
 
     if args.ssh:
-        return run_symbiotic_ssh(args.ssh, explicit_device=args.device, thinking_override=args.thinking, quiet=args.quiet)
+        return run_symbiotic_ssh(
+            args.ssh,
+            explicit_device=args.device,
+            thinking_override=args.thinking,
+            quiet=args.quiet,
+            show_tools=args.show_tools,
+        )
 
     is_quiet = bool(args.query) or args.quiet or os.getenv("NEO_QUIET", "").strip().lower() in ("1", "true", "yes")
     brain, fw_label, purged_count = bootstrap_secure_runtime(quiet=is_quiet)
     if args.thinking:
         os.environ["GEMINI_THINKING_LEVEL"] = args.thinking
     if args.query:
-        _execute_brain_turn(brain, args.query, target_device=args.device)
+        q_kw: Dict[str, Any] = {"target_device": args.device}
+        if args.show_tools:
+            q_kw["show_tools"] = True
+        _execute_brain_turn(brain, args.query, **q_kw)
         return 0
 
-    return run_repl(brain, fw_label, purged_count, target_device=args.device, quiet=args.quiet)
+    return run_repl(
+        brain,
+        fw_label,
+        purged_count,
+        target_device=args.device,
+        quiet=args.quiet,
+        show_tools=args.show_tools,
+    )
 
 
 if __name__ == "__main__":

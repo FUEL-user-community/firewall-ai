@@ -4,6 +4,7 @@ CLI turn execution, receipt rendering, pager, and local inspection meta-commands
 
 from contextlib import contextmanager
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -45,7 +46,7 @@ def _emit_or_page(block_text: str) -> None:
         os.getenv("NEO_PAGER", "1").strip() != "0"
         and sys.stdout.isatty()
         and sys.stdin.isatty()
-        and text_out.count("\n") >= max(16, term_rows - 4)
+        and text_out.count("\n") >= max(24, term_rows - 1)
         and bool(shutil.which("less"))
     )
     if use_pager:
@@ -53,7 +54,7 @@ def _emit_or_page(block_text: str) -> None:
             env = dict(os.environ)
             env["LESSSECURE"] = "1"
             subprocess.run(
-                ["less", "-RFX"],
+                ["less", "-RFX", "-PM?e(END - press q to return):lines %lt-%lb (space=next, q=quit)."],
                 input=text_out,
                 text=True,
                 encoding="utf-8",
@@ -68,8 +69,124 @@ def _emit_or_page(block_text: str) -> None:
     sys.stdout.flush()
 
 
-def _render_turn_output(result: Dict[str, Any]) -> None:
-    """Print reasoning hint, receipt tree (`#idx tool ... ms ok|blocked|failed`), and ANSI answer."""
+def _summarize_receipt_meta(raw_out: str) -> str:
+    """Format compact byte size plus subcommand or non-empty line count for receipt rows."""
+    txt = str(raw_out or "")
+    if not txt.strip():
+        return "(empty)"
+    nbytes = len(txt.encode("utf-8", errors="replace"))
+    size_str = f"{nbytes}B" if nbytes < 1024 else f"{nbytes / 1024:.1f}KB"
+    if "--- CMD: " in txt:
+        cmds = txt.count("--- CMD: ")
+        return f"({cmds} cmds, {size_str})"
+    nlines = sum(1 for ln in txt.splitlines() if ln.strip())
+    return f"({nlines} lines, {size_str})"
+
+
+def _format_receipt_hint(tool_name: str, args: Any) -> str:
+    """Build a concise bracketed argument hint so repeated tool calls stand out at a glance."""
+    if not isinstance(args, dict) or not args:
+        return ""
+    target = str(args.get("target_device") or "").strip()
+    tname = str(tool_name or "").strip().lower()
+    core = ""
+
+    if tname == "get_live_config":
+        scope = str(args.get("scope") or "running").strip().lower() or "running"
+        xp = str(args.get("xpath") or "").strip()
+        segs = [s for s in xp.strip("/").split("/") if s]
+        short_xp = f"…/{segs[-2]}/{segs[-1]}" if len(segs) > 2 else ("/" + "/".join(segs) if segs else xp)
+        core = f"{scope}: {short_xp}" if short_xp else scope
+    elif tname in ("test_packet_walk", "test_security_policy", "test_nat_policy", "test_pbf_policy"):
+        src = str(args.get("source") or "").strip()
+        dst = str(args.get("destination") or "").strip()
+        port_raw = args.get("port") if args.get("port") not in (None, "") else args.get("destination_port")
+        port = str(port_raw).strip() if port_raw not in (None, "") else ""
+        if src and dst:
+            core = f"{src}->{dst}:{port}" if port else f"{src}->{dst}"
+        elif src or dst:
+            core = src or dst
+    elif tname == "test_routing_fib":
+        ip = str(args.get("ip") or "").strip()
+        vr = str(args.get("virtual_router") or "").strip()
+        if ip:
+            core = f"{ip} ({vr})" if (vr and vr.lower() != "default") else ip
+    elif tname == "execute_log_query":
+        lt = str(args.get("log_type") or "").strip()
+        fq = str(args.get("filter_query") or "").strip()
+        if lt:
+            core = f"{lt}: {fq}" if fq else lt
+    elif tname == "execute_operational_command":
+        core = str(args.get("cmd") or args.get("command") or "").strip()
+    elif tname == "get_counter_delta":
+        aspect = str(args.get("aspect") or "drop").strip() or "drop"
+        win = args.get("window_sec")
+        core = f"{aspect}, {win}s" if win not in (None, "") else aspect
+    elif tname == "inspect_app_id":
+        core = str(args.get("app_names") or "").strip()
+    elif tname == "get_rule_hit_counts":
+        core = str(args.get("rule_base") or "").strip()
+    else:
+        other = [
+            (str(k), str(v).strip())
+            for k, v in args.items()
+            if k != "target_device" and v is not None and not isinstance(v, (dict, list)) and str(v).strip()
+        ]
+        if len(other) == 1:
+            core = other[0][1]
+        elif len(other) > 1:
+            core = ", ".join(f"{k}={v}" for k, v in other[:2])
+
+    if target and core:
+        inner = f"@{target} {core}"
+    elif target:
+        inner = f"@{target}"
+    else:
+        inner = core
+
+    inner = " ".join(inner.split())
+    if not inner:
+        return ""
+    if len(inner) > 38:
+        inner = inner[:35].rstrip() + "..."
+    return f"[{inner}]"
+
+
+def _fmt_tok(n: int) -> str:
+    return f"{n}" if n < 1000 else f"{n / 1000:.1f}k"
+
+
+def _format_turn_footer(result: Dict[str, Any]) -> str:
+    """Format a compact single-line turn duration and token/cache usage summary."""
+    if not isinstance(result, dict):
+        return ""
+    parts: List[str] = []
+    dur = result.get("duration_s")
+    if dur is not None and not isinstance(dur, bool) and isinstance(dur, (int, float)) and math.isfinite(dur) and dur >= 0:
+        parts.append(f"{float(dur):.1f}s")
+
+    usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+
+    def _tok(k: str) -> int:
+        v = usage.get(k)
+        if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+            return 0
+        return max(0, int(v))
+
+    inp = _tok("input_tokens")
+    cached = _tok("cached_tokens")
+    out = _tok("output_tokens")
+    thought = _tok("thought_tokens")
+    if inp + out + thought > 0:
+        in_part = f"{_fmt_tok(inp)} in ({_fmt_tok(cached)} cached)" if cached > 0 else f"{_fmt_tok(inp)} in"
+        out_part = f"{_fmt_tok(out)} out (+{_fmt_tok(thought)} thought)" if thought > 0 else f"{_fmt_tok(out)} out"
+        parts.append(f"{in_part} / {out_part}")
+
+    return " · ".join(parts)
+
+
+def _render_turn_output(result: Dict[str, Any], show_tools: bool = False) -> None:
+    """Print reasoning hint, receipt tree with size/line telemetry, ANSI answer, and turn footer."""
     reasoning = result.get("reasoning") or []
     receipts = result.get("receipts") or []
     verdict = str(result.get("verdict") or "").strip()
@@ -97,13 +214,31 @@ def _render_turn_output(result: Dict[str, Any]) -> None:
             status = str(rec.get("status") or "ok").lower()
             s_col = C_GREEN if status == "success" else (C_YELLOW if status in ("blocked", "partial") else C_RED)
             s_lbl = "ok" if status == "success" else status
-            pad = "." * max(2, 38 - len(tname))
+            raw_out = str(rec.get("raw_output") or "")
+            meta_lbl = _summarize_receipt_meta(raw_out)
+            hint = _format_receipt_hint(tname, rec.get("args"))
+            plain_len = len(tname) + (len(hint) + 1 if hint else 0)
+            pad = "." * max(2, 34 - plain_len)
+            hint_seg = f" {C_DIM}{hint}{C_RESET}" if hint else ""
             buf_lines.append(
-                f"{C_DIM}{branch} #{idx} {C_RESET}{tname} {C_DIM}{pad} {dur:.1f}ms{C_RESET}  {s_col}{s_lbl}{C_RESET}"
+                f"{C_DIM}{branch} #{idx} {C_RESET}{tname}{hint_seg} {C_DIM}{pad} {dur:.1f}ms{C_RESET}  {s_col}{s_lbl}{C_RESET}  {C_DIM}{meta_lbl}{C_RESET}"
             )
+            if show_tools and raw_out.strip():
+                non_empty = [ln.rstrip() for ln in raw_out.splitlines() if ln.strip()]
+                gutter = "  " if idx == total else "│ "
+                for pln in non_empty[:6]:
+                    snippet = pln[:110] + ("..." if len(pln) > 110 else "")
+                    buf_lines.append(f"{C_DIM}{gutter}  {snippet}{C_RESET}")
+                if len(non_empty) > 6:
+                    buf_lines.append(
+                        f"{C_DIM}{gutter}  (+{len(non_empty) - 6} more lines; use inspect {idx}){C_RESET}"
+                    )
         buf_lines.append("")
 
     buf_lines.append(f"{C_GREEN}{C_BOLD}neo >{C_RESET} {render_markdown_ansi(verdict)}")
+    footer = _format_turn_footer(result)
+    if footer:
+        buf_lines.append(f"{C_DIM}  {footer}{C_RESET}")
     buf_lines.append("")
     _emit_or_page("\n".join(buf_lines))
 
@@ -130,13 +265,26 @@ def _print_help(symbiotic: bool = False) -> None:
         f"    {C_CYAN}{pfx}delta [drop|all] [sec]{C_RESET}     Live dp0 global counter delta window\n"
         f"{ai_block}"
         f"  {C_BOLD}Audit Trail{C_RESET}\n"
-        f"    {C_CYAN}{pfx}raw <N>{C_RESET}  |  {C_CYAN}{pfx}why{C_RESET}  |  {C_CYAN}{pfx}export [file.md]{C_RESET}  |  "
-        f"{C_CYAN}{pfx}status{C_RESET}  |  {C_CYAN}{pfx}mem{C_RESET}  |  {C_CYAN}{pfx}reset{C_RESET}{exit_tail}\n"
+        f"    {C_CYAN}{pfx}inspect <N|all>{C_RESET}  |  {C_CYAN}{pfx}trace [on|off]{C_RESET}  |  {C_CYAN}{pfx}why{C_RESET}  |  "
+        f"{C_CYAN}{pfx}export [file.md]{C_RESET}  |  {C_CYAN}{pfx}status{C_RESET}  |  {C_CYAN}{pfx}mem{C_RESET}  |  {C_CYAN}{pfx}reset{C_RESET}{exit_tail}\n"
         f"  {C_DIM}Effort:{C_RESET} {C_CYAN}{pfx}deep <query>{C_RESET} (xhigh)  {C_DIM}|{C_RESET}  {C_CYAN}{pfx}quick <query>{C_RESET} (low)\n"
     )
 
 
 _print_quick_menu = _print_help
+
+
+def _format_spinner_line(msg: str) -> str:
+    """Collapse newlines, strip markdown emphasis, and clamp below terminal width to avoid soft-wrapping."""
+    collapsed = " ".join(str(msg or "").split()).replace("**", "").replace("__", "")
+    try:
+        cols = shutil.get_terminal_size((80, 24)).columns
+    except (OSError, ValueError):
+        cols = 80
+    max_len = max(16, min(100, cols - 6))
+    if len(collapsed) > max_len:
+        return collapsed[: max_len - 3].rstrip() + "..."
+    return collapsed
 
 
 @contextmanager
@@ -150,15 +298,15 @@ def _brain_turn_signal_guard(silent_flag: Optional[List[bool]] = None):
         abort_event.set()
         if not silent_flag or not silent_flag[0]:
             try:
-                os.write(sys.stdout.fileno(), f"\r\033[K{C_YELLOW}[aborting turn...]{C_RESET}\n".encode("utf-8"))
+                os.write(sys.stdout.fileno(), f"\r\033[2K{C_YELLOW}[aborting turn...]{C_RESET}\n".encode("utf-8"))
             except (OSError, ValueError):
                 logger.debug("[CLI] Skipping raw stdout abort marker during SIGINT.")
 
     def _on_status(msg: str) -> None:
-        clean = str(msg or "").replace("\n", " ").strip()[:110]
+        clean = _format_spinner_line(msg)
         latest_status[0] = clean
         if not silent_flag or not silent_flag[0]:
-            sys.stdout.write(f"\r\033[K{C_DIM}  ⟳ {clean}{C_RESET}")
+            sys.stdout.write(f"\r\033[2K{C_DIM}  ⟳ {clean}{C_RESET}")
             sys.stdout.flush()
 
     signal.signal(signal.SIGINT, _on_sigint)
@@ -166,7 +314,7 @@ def _brain_turn_signal_guard(silent_flag: Optional[List[bool]] = None):
         yield abort_event, _on_status, latest_status
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
-        sys.stdout.write("\r\033[K")
+        sys.stdout.write("\r\033[2K")
         sys.stdout.flush()
 
 
@@ -186,6 +334,7 @@ def _execute_brain_turn(
     ssh_context: str = "",
     target_mode: str = "default",
     sp3_overlay: str = "",
+    show_tools: bool = False,
 ) -> Dict[str, Any]:
     """Run one `CoreBrain.investigate()` turn with `SIGINT` cancellation and render output."""
     eff_mode = target_mode
@@ -207,7 +356,7 @@ def _execute_brain_turn(
         res = brain.investigate(eff_query, **investigate_kw)
 
     if isinstance(res, dict):
-        _render_turn_output(res)
+        _render_turn_output(res, show_tools=show_tools)
         return res
     print(f"{C_GREEN}{C_BOLD}neo >{C_RESET} {res}\n")
     return {"verdict": str(res), "receipts": [], "reasoning": [], "trace_id": ""}
@@ -460,6 +609,7 @@ def _handle_status(brain, state_box: Dict[str, Any], target_device: Optional[str
     purged_str = f"{purged} env key(s) purged before child spawn" if purged is not None else "sealed in memory"
     mem_len = len(brain.get_resident_memory_snapshot()) if hasattr(brain, "get_resident_memory_snapshot") else 0
     pager_str = "off" if os.getenv("NEO_PAGER", "1").strip() == "0" else "less -RFX"
+    trace_str = f"{C_GREEN}on{C_RESET}" if meta.get("show_tools") else f"{C_DIM}off{C_RESET}"
 
     print(
         f"\n{C_BOLD}── NEO Runtime Status ──{C_RESET}\n"
@@ -468,7 +618,7 @@ def _handle_status(brain, state_box: Dict[str, Any], target_device: Optional[str
         f"  Toolset  : {tool_count} read-only tools mounted\n"
         f"  Model    : {model_name} (thinking: {effort})\n"
         f"  Secrets  : {purged_str}\n"
-        f"  Session  : {mem_len}/10 turns in memory   {C_DIM}|{C_RESET}   Pager: {pager_str}\n"
+        f"  Session  : {mem_len}/10 turns in memory   {C_DIM}|{C_RESET}   Pager: {pager_str}   {C_DIM}|{C_RESET}   Trace: {trace_str}\n"
     )
 
 
@@ -479,7 +629,7 @@ def build_completion_candidates(
     prefix: str = "/",
 ) -> List[str]:
     """Return sorted command or `macro <name>` completions for stdlib `readline`."""
-    base_cmds = ["profile", "walk", "diff", "delta", "macro", "status", "raw", "why", "export", "mem", "reset", "help"]
+    base_cmds = ["profile", "walk", "diff", "delta", "macro", "status", "inspect", "trace", "why", "export", "mem", "reset", "help"]
     if prefix == "/":
         base_cmds.append("exit")
 
@@ -541,9 +691,26 @@ def is_meta_command(cmd_body: str, symbiotic: bool = False) -> bool:
     parts = q.split()
     head = parts[0].lower()
     if len(parts) == 2 and parts[1].lower() in ("?", "-h", "--help"):
-        return head in ("help", "status", "reset", "mem", "why", "profile", "diff", "raw", "walk", "macro", "delta", "export")
-    if head == "raw":
-        return len(parts) == 1 or (len(parts) == 2 and parts[1].isdigit())
+        return head in (
+            "help",
+            "status",
+            "reset",
+            "mem",
+            "why",
+            "profile",
+            "diff",
+            "inspect",
+            "raw",
+            "trace",
+            "walk",
+            "macro",
+            "delta",
+            "export",
+        )
+    if head in ("inspect", "raw"):
+        return len(parts) == 1 or (len(parts) == 2 and (parts[1].isdigit() or parts[1].lower() == "all"))
+    if head == "trace":
+        return len(parts) == 1 or (len(parts) == 2 and parts[1].lower() in ("on", "off"))
     if head == "walk":
         if len(parts) == 1:
             return True
@@ -633,12 +800,24 @@ def _dispatch_shared_meta_command(
             ]
             _emit_or_page("\n".join(why_blocks))
         return True
-    if head == "raw":
+    if head in ("inspect", "raw"):
         receipts = last_result.get("receipts") or []
-        if len(parts) < 2 or parts[1].strip().lower() in ("?", "-h", "--help") or not parts[1].isdigit():
+        arg1 = parts[1].strip().lower() if len(parts) > 1 else ""
+        if arg1 == "all":
+            if not receipts:
+                print(f"{C_DIM}[{head}] No tool receipts recorded on the previous turn.{C_RESET}\n")
+                return True
+            blocks = [
+                f"{C_BOLD}── STEP #{i}: {r.get('tool')} ({r.get('status')}, {r.get('duration_ms')}ms) ──{C_RESET}\n"
+                f"Args: {r.get('args')}\n\n{r.get('raw_output', '')}\n"
+                for i, r in enumerate(receipts, 1)
+            ]
+            _emit_or_page("\n".join(blocks))
+            return True
+        if len(parts) < 2 or arg1 in ("?", "-h", "--help") or not parts[1].isdigit():
             print(
-                f"{C_YELLOW}Usage: raw <step_number> (1..{len(receipts)}){C_RESET}\n"
-                f"{C_DIM}Example: raw 1{C_RESET}\n"
+                f"{C_YELLOW}Usage: {head} <step_number|all> (1..{len(receipts)}){C_RESET}\n"
+                f"{C_DIM}Examples: {head} 1  |  {head} all{C_RESET}\n"
             )
             return True
         step_idx = int(parts[1]) - 1
@@ -647,10 +826,25 @@ def _dispatch_shared_meta_command(
             return True
         rec = receipts[step_idx]
         _emit_or_page(
-            f"{C_BOLD}── RAW RECEIPT #{step_idx + 1}: {rec.get('tool')} "
+            f"{C_BOLD}── STEP #{step_idx + 1}: {rec.get('tool')} "
             f"({rec.get('status')}, {rec.get('duration_ms')}ms) ──{C_RESET}\n"
             f"Args: {rec.get('args')}\n\n{rec.get('raw_output', '')}\n"
         )
+        return True
+    if head == "trace":
+        meta = state_box.setdefault("runtime_meta", {})
+        arg1 = parts[1].strip().lower() if len(parts) > 1 else ""
+        if arg1 in ("?", "-h", "--help"):
+            print(f"{C_YELLOW}Usage: trace [on|off]{C_RESET}\n")
+            return True
+        if arg1 == "on":
+            meta["show_tools"] = True
+        elif arg1 == "off":
+            meta["show_tools"] = False
+        else:
+            meta["show_tools"] = not bool(meta.get("show_tools"))
+        lbl = f"{C_GREEN}ON{C_RESET}" if meta["show_tools"] else f"{C_DIM}OFF{C_RESET}"
+        print(f"{C_BOLD}[trace]{C_RESET} Inline tool-output previews: {lbl}\n")
         return True
     if head == "profile":
         _handle_profile(target_device=target_device)

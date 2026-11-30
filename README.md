@@ -7,9 +7,9 @@ Neo Node runs an out-of-band PAN-OS diagnostic loop inside a single local termin
 ```text
 Operator Input (-q / REPL / --ssh @, + @, | @ / bash neo_tmux.sh)
   -> CoreBrain (Gemini v2 native thinking + 3-section SHA-256 prompts.yaml + <peripheral_device_state> + 10-turn memory)
-  -> ToolKeeper (67 flat read-only tools: 14 native + 53 YAML) -> ToolExecutor (CircuitBreaker, PolicyEngine, TOOL_SCHEMAS, 32k-char cap, Scrubber)
+  -> ToolKeeper (68 flat read-only tools: 15 native + 53 YAML) -> ToolExecutor (CircuitBreaker, PolicyEngine, TOOL_SCHEMAS, 32k-char cap, Scrubber)
   -> PanOSClient (leaf SHA-256 TLS pin + normalize_panos_op_cli + XML-API op/log/report/config + 6-stage SP3 test_packet_walk + t1-t0 get_counter_delta)
-  -> ToxicXmlSanitizer (XML -> attribute-preserving YAML) + ANSI Receipt Tree + less -RFX Pager
+  -> ToxicXmlSanitizer (XML -> attribute-preserving YAML) + ANSI Receipt Tree (inline hints + token/duration footer) + less -RFX Pager
 ```
 
 ## Quick Start
@@ -68,7 +68,8 @@ Inside the standalone REPL use `/cmd` (or `/?` / `/` menu); inside `--ssh` use `
 | `@status` / `/status` | Local (`$0.00`) | Print active target, TLS mode, `READ_ONLY` guard, mounted tool count, model/thinking effort, & memory |
 | `@export [file.md]` / `/export` | Local | Save the last report and receipt table as scrubbed Markdown |
 | `@why` / `/why` | Local | Print the model's native reasoning trace from the last turn |
-| `@raw <N>` / `/raw <N>` | Local | Print raw sanitized output for `[Step N]` |
+| `@inspect <N\|all>` / `/inspect` | Local | Inspect sanitized args & output for Step `N` or `all` steps (`raw` alias supported) |
+| `@trace [on\|off]` / `/trace` | Local | Toggle compact inline tool-output previews directly below receipt lines (`--show-tools`) |
 | `@mem` / `/mem` | Local | Inspect the 10-turn rolling session memory |
 | `@reset` / `/reset` | Local | Clear rolling session memory and `<peripheral_device_state>` |
 | `@?` / `@help` / `/?` / `/help` | Local | Show grouped quick reference (`/exit` or `/quit` exits the standalone REPL) |
@@ -87,7 +88,7 @@ Inside the standalone REPL use `/cmd` (or `/?` / `/` menu); inside `--ssh` use `
 | Path | Responsibility |
 | :--- | :--- |
 | `neo_cli.py`, `neo_tmux.sh`, `core/cli/` | CLI entrypoint (`neo` / `neo_cli.py`: `-q`, `--init`, `--check`, `--models`, `--quiet`, `--thinking`, REPL, POSIX `--ssh` PTY, `tmux` launcher), ANSI/VT100/SP3 parsers, PTY drain, meta-commands, pager |
-| `core/brain.py`, `core/pipeline/` | Gemini v2 loop (`CoreBrain`, `genai_compat.py`), `<peripheral_device_state>`, `ToolKeeper` (`67` tools), `ToolExecutor` (`32k-char` cap), Pydantic `tool_schemas.py`, `outcomes.py`, `prompt_assembler.py`, `model_config.py`, `synthesizer.py` |
+| `core/brain.py`, `core/pipeline/` | Gemini v2 loop (`CoreBrain`, `genai_compat.py`), `<peripheral_device_state>`, `ToolKeeper` (`68` tools: `15` native including `get_counter_delta` + `53` YAML), `ToolExecutor` (`32k-char` cap), Pydantic `tool_schemas.py`, `outcomes.py`, `prompt_assembler.py`, `model_config.py`, `synthesizer.py` |
 | `core/panos/` | `client.py` (TLS leaf pinning, CLI normalizer, XML error parser, pool), `ops.py` (op CLI, 6-stage SP3 `test_packet_walk`, `get_counter_delta`), `logs.py`, `config.py`, `posture.py` |
 | `core/safety/` | `command_filter.py`, `policy_engine.py`, `hitl.py`, `circuit_breaker.py`, `scrubber.py` |
 | `core/integrations/`, `core/utils/` | `secrets.py` (`.env` loader + `_SEALED_VAULT`), `xml_to_yaml.py` (`ToxicXmlSanitizer`) |

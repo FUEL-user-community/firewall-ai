@@ -1,7 +1,7 @@
 """
 Tool registry loader.
 
-Mounts all 14 native read-only PAN-OS tools plus every operational CLI wrapper/macro from
+Mounts all 15 native read-only PAN-OS tools plus every operational CLI wrapper/macro from
 `config/commands.yaml` flat on Turn 0 with explicit Python `inspect.Signature` bindings.
 """
 
@@ -18,6 +18,7 @@ from core.panos.config import get_live_config
 from core.panos.logs import execute_log_query
 from core.panos.ops import (
     execute_operational_command,
+    get_counter_delta,
     test_nat_policy,
     test_packet_walk,
     test_pbf_policy,
@@ -192,6 +193,7 @@ class ToolKeeper:
             inspect_app_id,
             get_rule_hit_counts,
             execute_operational_command,
+            get_counter_delta,
             get_live_config,
             execute_log_query,
         ]

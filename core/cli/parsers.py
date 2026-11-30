@@ -346,14 +346,70 @@ def _extract_compact_self_trap(reasoning_list: List[Dict[str, Any]]) -> str:
     return ""
 
 
+def _format_inline_md(line: str) -> str:
+    fmt_line = re.sub(r"\*\*([^*\n]+)\*\*", rf"{C_BOLD}\1{C_RESET}", line)
+    return re.sub(r"`([^`\n]+)`", rf"{C_CYAN}\1{C_RESET}", fmt_line)
+
+
+def _split_md_table_row(line: str) -> Optional[List[str]]:
+    s = line.strip()
+    if "|" not in s:
+        return None
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    cells = [c.strip() for c in s.split("|")]
+    return cells if len(cells) >= 2 else None
+
+
+def _render_md_table(table_lines: List[str]) -> List[str]:
+    rows = [r for ln in table_lines if (r := _split_md_table_row(ln)) is not None]
+    if len(rows) < 2:
+        return [_format_inline_md(ln) for ln in table_lines]
+
+    header = rows[0]
+    body = rows[2:]  # skip separator row at rows[1]
+    ncols = max(len(r) for r in [header, *body])
+    norm_rows = [r + [""] * (ncols - len(r)) for r in [header, *body]]
+    vis_widths = [max(len(_format_inline_md_plain(r[c])) for r in norm_rows) for c in range(ncols)]
+    for c in range(max(0, ncols - 1)):
+        vis_widths[c] = min(vis_widths[c], 34)
+
+    rendered: List[str] = []
+    for r_idx, row in enumerate(norm_rows):
+        parts: List[str] = []
+        for c in range(ncols):
+            raw_cell = row[c]
+            plain = _format_inline_md_plain(raw_cell)
+            styled = f"{C_BOLD}{plain}{C_RESET}" if r_idx == 0 else _format_inline_md(raw_cell)
+            if c < ncols - 1:
+                pad = max(0, vis_widths[c] - len(plain))
+                parts.append(f"{styled}{' ' * pad}")
+            else:
+                parts.append(styled)
+        rendered.append("  ".join(parts).rstrip())
+        if r_idx == 0:
+            divider_len = min(96, sum(vis_widths[:-1]) + (len(norm_rows[0][-1]) if ncols else 0) + 2 * max(0, ncols - 1))
+            rendered.append(f"{C_DIM}{'─' * max(16, divider_len)}{C_RESET}")
+    return rendered
+
+
+def _format_inline_md_plain(line: str) -> str:
+    return re.sub(r"\*\*([^*\n]+)\*\*|`([^`\n]+)`", lambda m: m.group(1) or m.group(2) or "", line)
+
+
 def render_markdown_ansi(text: str) -> str:
-    """Render Markdown headings, inline code, bold text, and fenced blocks to ANSI terminal text."""
+    """Render Markdown headings, pipe tables, inline code, bold text, and fenced blocks to ANSI text."""
     if not text:
         return ""
     norm = re.sub(r"\n{3,}", "\n\n", text.replace("\r\n", "\n")).strip()
+    lines = norm.split("\n")
     lines_out: List[str] = []
     in_fence = False
-    for raw_line in norm.split("\n"):
+    i = 0
+    while i < len(lines):
+        raw_line = lines[i]
         stripped = raw_line.strip()
         if stripped.startswith("```"):
             lang = stripped[3:].strip()
@@ -364,17 +420,34 @@ def render_markdown_ansi(text: str) -> str:
             else:
                 in_fence = False
                 lines_out.append(f"{C_DIM}──────{C_RESET}")
+            i += 1
             continue
         if in_fence:
             lines_out.append(f"  {C_CYAN}{raw_line}{C_RESET}")
+            i += 1
             continue
 
         heading_m = re.match(r"^(#{1,4})\s+(.*)$", raw_line)
         if heading_m:
-            lines_out.append(f"{C_BOLD}{C_CYAN}{heading_m.group(2).strip()}{C_RESET}")
+            clean_hdr = _format_inline_md_plain(heading_m.group(2).strip())
+            lines_out.append(f"{C_BOLD}{C_CYAN}{clean_hdr}{C_RESET}")
+            i += 1
             continue
 
-        fmt_line = re.sub(r"\*\*([^*\n]+)\*\*", rf"{C_BOLD}\1{C_RESET}", raw_line)
-        fmt_line = re.sub(r"`([^`\n]+)`", rf"{C_CYAN}\1{C_RESET}", fmt_line)
-        lines_out.append(fmt_line)
+        if (
+            i + 1 < len(lines)
+            and _split_md_table_row(raw_line) is not None
+            and re.match(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$", lines[i + 1])
+        ):
+            tbl = [raw_line, lines[i + 1]]
+            j = i + 2
+            while j < len(lines) and _split_md_table_row(lines[j]) is not None:
+                tbl.append(lines[j])
+                j += 1
+            lines_out.extend(_render_md_table(tbl))
+            i = j
+            continue
+
+        lines_out.append(_format_inline_md(raw_line))
+        i += 1
     return "\n".join(lines_out)

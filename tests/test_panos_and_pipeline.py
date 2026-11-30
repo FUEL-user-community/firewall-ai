@@ -1029,3 +1029,107 @@ def test_w3_w4_panos_plane_and_pipeline_contracts(monkeypatch, tmp_path) -> None
     monkeypatch.setattr("core.pipeline.tool_keeper.execute_operational_command", lambda c, target_device=None: captured_cmds.append(c) or "ok")
     url_fn(url="https://example.com/?a=1&b=2")
     assert captured_cmds == ["test url https://example.com/?a=1%26b=2"]
+
+
+def test_counter_delta_mounted_and_usage_accumulated(monkeypatch) -> None:
+    import threading
+    import core.brain as brain_mod
+    from core.brain import CoreBrain
+    from core.pipeline.genai_compat import _GenaiV2ResponseView
+    from core.pipeline.synthesizer import ResponseSynthesizer
+    from core.pipeline.tool_keeper import ToolKeeper
+    from core.pipeline.tool_schemas import GetCounterDeltaArgs
+    from core.safety.policy_engine import PolicyEngine
+
+    tk = ToolKeeper()
+    tools = tk.get_tools()
+    tool_names = {t.__name__ for t in tools}
+    assert "get_counter_delta" in tool_names
+    assert len(tools) == 15 + len(tk.commands) == 68
+    assert PolicyEngine("READ_ONLY").check("get_counter_delta") is True
+
+    assert GetCounterDeltaArgs(aspect="DROP", window_sec="20").model_dump() == {
+        "aspect": "drop",
+        "window_sec": 10.0,
+        "target_device": None,
+    }
+    assert GetCounterDeltaArgs(aspect=None, window_sec="0.2").window_sec == 1.0
+    with pytest.raises(ValueError):
+        GetCounterDeltaArgs(aspect="bad aspect!")
+    with pytest.raises(ValueError):
+        GetCounterDeltaArgs(window_sec="not-a-num")
+
+    raw_with_usage = SimpleNamespace(
+        candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(text="done", thought=False, function_call=None)]))],
+        prompt_feedback=None,
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=1200,
+            cached_content_token_count=800,
+            candidates_token_count=350,
+            thoughts_token_count=None,
+        ),
+    )
+    view = _GenaiV2ResponseView(raw_with_usage)
+    assert view.usage == {
+        "input_tokens": 1200,
+        "cached_tokens": 800,
+        "output_tokens": 350,
+        "thought_tokens": 0,
+    }
+    no_usage_view = _GenaiV2ResponseView(SimpleNamespace(candidates=[], prompt_feedback=None))
+    assert no_usage_view.usage == {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "thought_tokens": 0}
+
+    def dummy_probe() -> str:
+        return "ok"
+
+    turn_resps = iter([
+        SimpleNamespace(
+            text="",
+            parts=[SimpleNamespace(text="", function_call=SimpleNamespace(name="dummy_probe", args={}))],
+            usage={"input_tokens": 500, "cached_tokens": 200, "output_tokens": 40, "thought_tokens": 10},
+        ),
+        SimpleNamespace(
+            text="All clear [Step 1].",
+            parts=[SimpleNamespace(text="All clear [Step 1].", function_call=None)],
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=600,
+                cached_content_token_count=300,
+                candidates_token_count=80,
+                thoughts_token_count=True,
+            ),
+        ),
+    ])
+
+    class _UsageChat:
+        def send_message(self, _payload, disable_tools=False):
+            return next(turn_resps)
+
+    class _UsageModel:
+        def start_chat(self, **_kw):
+            return _UsageChat()
+
+    monkeypatch.setattr(brain_mod, "build_reality_prompt", lambda *_a, **_kw: "reality")
+    monkeypatch.setattr(brain_mod, "build_fleet_context", lambda: "")
+
+    brain = CoreBrain.__new__(CoreBrain)
+    brain.api_key = "fake"
+    brain.model = _UsageModel()
+    brain.model_name = "gemini-4-neon"
+    brain.tools = [dummy_probe]
+    brain.keeper = SimpleNamespace(get_tools=lambda: [dummy_probe])
+    brain.policy = PolicyEngine("READ_ONLY", allowed_tools={"dummy_probe"})
+    brain.hitl = None
+    brain.synthesizer = ResponseSynthesizer()
+    brain.license_context = ""
+    brain._resident_memory = []
+    brain._session_facts = {}
+    brain._memory_lock = threading.Lock()
+
+    out = brain.investigate("usage check", return_details=True)
+    assert isinstance(out["duration_s"], float) and out["duration_s"] >= 0.0
+    assert out["usage"] == {
+        "input_tokens": 1100,
+        "cached_tokens": 500,
+        "output_tokens": 120,
+        "thought_tokens": 10,
+    }

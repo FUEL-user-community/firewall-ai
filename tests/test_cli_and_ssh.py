@@ -401,6 +401,7 @@ def test_run_init_wizard_writes_env_without_printing_secrets(monkeypatch, tmp_pa
 
 
 def test_w5_ssh_validation_meta_dispatch_vt100_and_pty_pager(monkeypatch, tmp_path) -> None:
+    import os
     import select
     import threading
     import pytest
@@ -449,3 +450,123 @@ def test_w5_ssh_validation_meta_dispatch_vt100_and_pty_pager(monkeypatch, tmp_pa
     secret_out = tmp_path / "export.md"
     assert meta_commands._write_private_file(secret_out, "ok\n", interactive_overwrite=False) is True
     assert secret_out.read_text(encoding="utf-8") == "ok\n"
+
+    # UI glitch regressions: spinner clamps below terminal columns & headings/tables strip raw markdown syntax.
+    monkeypatch.setattr(meta_commands.shutil, "get_terminal_size", lambda _fallback=None: os.terminal_size((40, 24)))
+    with meta_commands._brain_turn_signal_guard() as (_ab, on_status, latest_status):
+        on_status("[THINKING] **My Approach** | " + "x" * 100)
+        assert len(latest_status[0]) <= 34
+        assert "**" not in latest_status[0]
+
+    rendered = parsers.render_markdown_ansi(
+        "### Packet Walk (`fw-hq` / `lab-vr`) `[Step 4]`\n\n"
+        "| Stage | Result |\n"
+        "| :--- | :--- |\n"
+        "| 1. Ingress | `ethernet1/2` |"
+    )
+    assert "`" not in rendered
+    assert ":---" not in rendered
+    assert "Packet Walk (fw-hq / lab-vr) [Step 4]" in parsers.strip_ansi(rendered)
+    assert "1. Ingress" in parsers.strip_ansi(rendered)
+
+    # Receipt inline telemetry, inspect <N|all>, and trace toggle/non-hijack regressions.
+    assert meta_commands._summarize_receipt_meta("--- CMD: show a ---\nok\n--- CMD: show b ---\nok") == "(2 cmds, 45B)"
+    assert meta_commands._summarize_receipt_meta("line1\nline2") == "(2 lines, 11B)"
+    assert meta_commands._summarize_receipt_meta("   ") == "(empty)"
+
+    assert meta_commands.is_meta_command("inspect 1", symbiotic=True) is True
+    assert meta_commands.is_meta_command("inspect all", symbiotic=True) is True
+    assert meta_commands.is_meta_command("trace on", symbiotic=True) is True
+    assert meta_commands.is_meta_command("trace off", symbiotic=True) is True
+    assert meta_commands.is_meta_command("inspect why bgp flapped", symbiotic=True) is False
+    assert meta_commands.is_meta_command("trace 10.0.0.1 to 8.8.8.8", symbiotic=True) is False
+
+    emitted_inspect = []
+    monkeypatch.setattr(meta_commands, "_emit_or_page", lambda txt: emitted_inspect.append(txt))
+    sb_trace = {
+        "last_result": {
+            "verdict": "ok",
+            "receipts": [
+                {"tool": "t1", "status": "success", "duration_ms": 10.0, "args": {}, "raw_output": "alpha\nbeta"},
+                {"tool": "t2", "status": "success", "duration_ms": 20.0, "args": {}, "raw_output": "gamma"},
+            ],
+        },
+        "runtime_meta": {},
+    }
+    assert meta_commands._dispatch_shared_meta_command("inspect all", object(), sb_trace, symbiotic=True) is True
+    assert "STEP #1: t1" in emitted_inspect[-1] and "STEP #2: t2" in emitted_inspect[-1]
+    assert meta_commands._dispatch_shared_meta_command("trace on", object(), sb_trace, symbiotic=True) is True
+    assert sb_trace["runtime_meta"]["show_tools"] is True
+    meta_commands._render_turn_output(sb_trace["last_result"], show_tools=True)
+    assert "alpha" in emitted_inspect[-1] and "(2 lines, 10B)" in emitted_inspect[-1]
+
+    # Receipt inline key-arg hints and single-line turn footer.
+    assert (
+        meta_commands._format_receipt_hint(
+            "get_live_config",
+            {"xpath": "/config/devices/entry[@name='localhost.localdomain']/vsys/entry[@name='vsys1']/rulebase/nat", "scope": "running"},
+        )
+        == "[running: …/rulebase/nat]"
+    )
+    assert (
+        meta_commands._format_receipt_hint(
+            "get_live_config",
+            {"xpath": "/config/devices/entry[@name='localhost.localdomain']/vsys/entry[@name='vsys1']/rulebase/security", "scope": "candidate"},
+        )
+        == "[candidate: …/rulebase/security]"
+    )
+    assert (
+        meta_commands._format_receipt_hint(
+            "test_packet_walk",
+            {"source": "192.168.1.10", "destination": "1.1.1.1", "port": 443, "target_device": "fw-hq"},
+        )
+        == "[@fw-hq 192.168.1.10->1.1.1.1:443]"
+    )
+    assert meta_commands._format_receipt_hint("get_counter_delta", {"aspect": "drop", "window_sec": 3.0}) == "[drop, 3.0s]"
+    assert meta_commands._format_receipt_hint("get_device_profile", {}) == ""
+
+    assert (
+        meta_commands._format_turn_footer(
+            {
+                "duration_s": 3.84,
+                "usage": {"input_tokens": 9200, "cached_tokens": 7800, "output_tokens": 540, "thought_tokens": 310},
+            }
+        )
+        == "3.8s · 9.2k in (7.8k cached) / 540 out (+310 thought)"
+    )
+    assert (
+        meta_commands._format_turn_footer(
+            {"duration_s": 1.2, "usage": {"input_tokens": 500, "cached_tokens": 0, "output_tokens": 120, "thought_tokens": 0}}
+        )
+        == "1.2s · 500 in / 120 out"
+    )
+    assert meta_commands._format_turn_footer({"duration_s": 0.9, "usage": {"input_tokens": 0, "output_tokens": 0}}) == "0.9s"
+    assert meta_commands._format_turn_footer({}) == ""
+
+    meta_commands._render_turn_output(
+        {
+            "verdict": "NAT vs Security verified.",
+            "receipts": [
+                {
+                    "tool": "get_live_config",
+                    "status": "success",
+                    "duration_ms": 120.5,
+                    "args": {"xpath": "/config/devices/vsys/rulebase/nat", "scope": "running"},
+                    "raw_output": "rule1\n",
+                },
+                {
+                    "tool": "test_packet_walk",
+                    "status": "success",
+                    "duration_ms": 450.0,
+                    "args": {"source": "10.0.0.1", "destination": "8.8.8.8", "port": "443"},
+                    "raw_output": "allow\n",
+                },
+            ],
+            "duration_s": 2.4,
+            "usage": {"input_tokens": 2500, "cached_tokens": 1500, "output_tokens": 300, "thought_tokens": 0},
+        }
+    )
+    rendered_plain = parsers.strip_ansi(emitted_inspect[-1])
+    assert "[running: …/rulebase/nat]" in rendered_plain
+    assert "[10.0.0.1->8.8.8.8:443]" in rendered_plain
+    assert "2.4s · 2.5k in (1.5k cached) / 300 out" in rendered_plain

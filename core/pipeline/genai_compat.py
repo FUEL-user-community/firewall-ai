@@ -44,8 +44,36 @@ class _GenaiV2PartView:
         self.function_call = fc if (fc is not None and getattr(fc, "name", None)) else None
 
 
+def _extract_usage_metadata(raw_resp: Any) -> Dict[str, int]:
+    """Safely normalize `usage_metadata` token counts to non-negative ints (ignoring `None`/bools)."""
+    counts = {
+        "input_tokens": 0,
+        "cached_tokens": 0,
+        "output_tokens": 0,
+        "thought_tokens": 0,
+    }
+    meta = getattr(raw_resp, "usage_metadata", None)
+    if meta is None:
+        return counts
+    field_map = (
+        ("input_tokens", "prompt_token_count"),
+        ("cached_tokens", "cached_content_token_count"),
+        ("output_tokens", "candidates_token_count"),
+        ("thought_tokens", "thoughts_token_count"),
+    )
+    for dst_key, src_attr in field_map:
+        raw_val = meta.get(src_attr) if isinstance(meta, dict) else getattr(meta, src_attr, None)
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        if isinstance(raw_val, (int, float)):
+            ival = int(raw_val)
+            if ival > 0:
+                counts[dst_key] = ival
+    return counts
+
+
 class _GenaiV2ResponseView:
-    """Normalize `GenerateContentResponse` fields (`parts`, `text`, `candidates`, `prompt_feedback`)."""
+    """Normalize `GenerateContentResponse` fields (`parts`, `text`, `candidates`, `prompt_feedback`, `usage`)."""
 
     def __init__(self, raw_resp: Any):
         self._raw = raw_resp
@@ -54,6 +82,7 @@ class _GenaiV2ResponseView:
         self.candidates = cands
         raw_parts = (cands[0].content.parts or []) if (cands and getattr(cands[0], "content", None)) else []
         self.parts = [_GenaiV2PartView(p) for p in raw_parts]
+        self.usage = _extract_usage_metadata(raw_resp)
 
     @property
     def text(self) -> str:

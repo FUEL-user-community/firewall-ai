@@ -78,6 +78,7 @@ class PolicyEngine:
         "inspect_app_id",
         "get_rule_hit_counts",
         "execute_operational_command",
+        "get_counter_delta",
         "get_live_config",
         "execute_log_query",
     })

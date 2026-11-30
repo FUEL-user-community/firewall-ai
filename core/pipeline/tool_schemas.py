@@ -6,6 +6,7 @@ before executing XML-API calls.
 """
 
 import ipaddress
+import math
 import re
 from typing import Optional, Union
 
@@ -13,6 +14,7 @@ from pydantic import BaseModel, field_validator
 
 _FQDN_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.\-]+$")
 _PREFIX_RE = re.compile(r"^[^/]+/\d{1,3}$")
+_COUNTER_ASPECT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 
 
 def _validate_address(v: str, *, allow_cidr: bool, allow_any: bool = True, allow_fqdn: bool = True) -> str:
@@ -282,12 +284,47 @@ class TestPbfPolicyArgs(BaseModel):
         return _coerce_opt_str(v)
 
 
+class GetCounterDeltaArgs(BaseModel):
+    aspect: str = "drop"
+    window_sec: Optional[Union[float, int, str]] = 3.0
+    target_device: Optional[str] = None
+
+    @field_validator("aspect", mode="before")
+    @classmethod
+    def validate_aspect(cls, v: Optional[str]) -> str:
+        clean = str(v if v is not None else "drop").strip().lower() or "drop"
+        if not _COUNTER_ASPECT_RE.match(clean):
+            raise ValueError(f"Invalid counter aspect '{v}'.")
+        return clean
+
+    @field_validator("window_sec", mode="before")
+    @classmethod
+    def coerce_window_sec(cls, v: Optional[Union[float, int, str]]) -> float:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return 3.0
+        if isinstance(v, bool):
+            raise ValueError(f"Invalid window_sec '{v}'.")
+        try:
+            val = float(v)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid window_sec '{v}'.") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"Invalid window_sec '{v}'.")
+        return max(1.0, min(10.0, val))
+
+    @field_validator("target_device")
+    @classmethod
+    def strip_target(cls, v: Optional[str]) -> Optional[str]:
+        return _coerce_opt_str(v)
+
+
 TOOL_SCHEMAS = {
     "test_security_policy": TestSecurityPolicyArgs,
     "test_nat_policy": TestNatPolicyArgs,
     "test_packet_walk": TestPacketWalkArgs,
     "test_routing_fib": TestRoutingFibArgs,
     "test_pbf_policy": TestPbfPolicyArgs,
+    "get_counter_delta": GetCounterDeltaArgs,
     "get_live_config": GetLiveConfigArgs,
     "execute_log_query": ExecuteLogQueryArgs,
     "execute_operational_command": ExecuteOperationalCommandArgs,
