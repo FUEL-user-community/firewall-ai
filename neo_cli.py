@@ -44,6 +44,7 @@ from core.cli.parsers import (
     C_YELLOW,
     build_hardened_ssh_argv,
     detect_panos_prompt_mode,
+    detect_ssh_pager_truncation,
     extract_echoed_command_after_prompt,
     extract_panos_test_match_tuple,
     extract_raw_after_prompt,
@@ -451,9 +452,10 @@ def run_symbiotic_ssh(
     def _get_scrubbed_ring() -> str:
         if not authenticated:
             return ""
-        base_txt = sanitize_ssh_capture(ssh_ring[-8192:]) if ssh_ring else ""
+        base_txt = sanitize_ssh_capture(ssh_ring)[-8192:].strip() if ssh_ring else ""
         cur_m = detect_panos_prompt_mode(tail_buf) or "unknown"
-        hdr = f"[SSH_STATE: prompt_mode={cur_m}]"
+        pager_trunc = detect_ssh_pager_truncation(ssh_ring[-2048:]) if ssh_ring else False
+        hdr = f"[SSH_STATE: prompt_mode={cur_m}, pager_truncated=true]" if pager_trunc else f"[SSH_STATE: prompt_mode={cur_m}]"
         return f"{hdr}\n{base_txt}".strip() if base_txt else hdr
 
     def _flush_short_echo(wait_sec: float = 0.08) -> None:
@@ -490,7 +492,7 @@ def run_symbiotic_ssh(
                 if detect_panos_prompt_mode(tail_buf) is not None:
                     authenticated = True
                 if authenticated:
-                    ssh_ring = (ssh_ring + decoded)[-12288:]
+                    ssh_ring = (ssh_ring + decoded)[-16384:]
 
             if stdin_fd in rlist:
                 try:
@@ -571,7 +573,7 @@ def run_symbiotic_ssh(
                             print(f"\n{C_YELLOW}[neo] Dual-plane turn interrupted — SSH session preserved.{C_RESET}")
                             captured_ssh = ""
                         if captured_ssh:
-                            ssh_ring = (ssh_ring + captured_ssh)[-12288:]
+                            ssh_ring = (ssh_ring + captured_ssh)[-16384:]
                             tail_buf = (tail_buf + captured_ssh)[-512:]
                     if not _safe_pty_write(master_fd, b"\r"):
                         with _cooked_guard():

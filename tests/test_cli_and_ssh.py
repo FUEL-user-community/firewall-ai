@@ -5,6 +5,8 @@ from core.cli.parsers import (
     _extract_compact_self_trap,
     build_hardened_ssh_argv,
     detect_panos_prompt_mode,
+    detect_ssh_pager_truncation,
+    extract_echoed_command_after_prompt,
     extract_panos_test_match_tuple,
     parse_dual_plane_split,
     sanitize_ssh_capture,
@@ -186,3 +188,20 @@ def test_parse_effort_prefix() -> None:
     assert parse_effort_prefix("QUICK show arp") == ("quick", "show arp")
     assert parse_effort_prefix("check health against rules") == ("default", "check health against rules")
     assert parse_effort_prefix("deep") == ("default", "deep")
+
+
+def test_post_less_pager_prompt_and_capture_hygiene() -> None:
+    post_less_tail = "lines 1-33\r\x1b[K\x1b[?1049l\x1b[24;1H\x1b>\x1b(Badmin@firewall-a> "
+    assert detect_panos_prompt_mode(post_less_tail) == "op"
+    assert extract_echoed_command_after_prompt(post_less_tail) == ("op", "")
+    assert detect_panos_prompt_mode("lines 1-33") is None
+    assert detect_panos_prompt_mode("Output showed lines 1-33 earlier\nadmin@firewall-a> ") == "op"
+
+    assert detect_ssh_pager_truncation("av-version: 5488\nlines 1-33\radmin@firewall-a> ") is True
+    assert detect_ssh_pager_truncation("av-version: 5488\nlines 1-33 (END)\radmin@firewall-a> ") is False
+
+    cleaned = sanitize_ssh_capture("show\x08\x08\x08\x08\x1b>\x1b(Bav-version: 5488\nlines 1-33\nadmin@firewall-a> ")
+    assert "av-version: 5488" in cleaned
+    assert "\x1b>" not in cleaned
+    assert "(B" not in cleaned
+    assert "lines 1-33" not in cleaned

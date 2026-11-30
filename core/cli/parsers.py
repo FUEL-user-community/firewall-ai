@@ -28,8 +28,14 @@ _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9_ -]*PRIVATE KEY-----", re.IGNORE
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9_ -]*PRIVATE KEY-----", re.IGNORECASE)
 _B64_KEY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]{20,}$")
 _B64_SHORT_TAIL_RE = re.compile(r"^[A-Za-z0-9+/]{4,}={0,2}$")
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
-_VT100_TOKEN_RE = re.compile(r"\x1b\][^\x07]*\x07|\x1b\[([0-9;?]*)([a-zA-Z])")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()/*+][A-Za-z0-9]|\x1b[>=78DEHM]"
+)
+_VT100_TOKEN_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[([0-9;?]*)([a-zA-Z])|\x1b[()/*+][A-Za-z0-9]|\x1b[>=78DEHM]"
+)
+_PAGER_ACTIVE_LINE_RE = re.compile(r"^(?:--more--|lines\s+\d+-\d+(?:/\d+)?)$", re.IGNORECASE)
+_PAGER_FOOTER_LINE_RE = re.compile(r"^(?:--more--|lines\s+\d+-\d+(?:/\d+)?(?:\s+\(end\))?)$", re.IGNORECASE)
 
 _PANOS_PROMPT_PREFIX_RE = r"(?:[A-Za-z0-9_.+-]+\\)?[A-Za-z0-9_.+-]+@[A-Za-z0-9_.-]+(?:\([^)]+\))*"
 _PANOS_PROMPT_LINE_RE = re.compile(rf"^\s*{_PANOS_PROMPT_PREFIX_RE}([>#])(.*)$")
@@ -57,13 +63,16 @@ def fold_vt100_line_edits(raw_text: str) -> str:
             if ch == "\x1b":
                 m = _VT100_TOKEN_RE.match(raw_line, idx)
                 if m:
-                    params, code = m.group(1), m.group(2)
+                    params, code = m.group(1) or "", m.group(2) or ""
                     if code == "K":
                         if params == "2":
                             buf.clear()
                             pos = 0
                         elif params in ("", "0"):
                             del buf[pos:]
+                    elif code in ("H", "f") or (code == "l" and "1049" in params):
+                        buf.clear()
+                        pos = 0
                     elif code == "D":
                         step = int(params) if params and params.isdigit() else 1
                         pos = max(0, pos - step)
@@ -135,13 +144,23 @@ def _redact_pem_lines(lines: List[str]) -> List[str]:
     return out
 
 
+def detect_ssh_pager_truncation(raw_pane_text: str) -> bool:
+    """Return True when the tail of raw PTY capture contains an un-finished PAN-OS pager footer."""
+    if not raw_pane_text:
+        return False
+    clean = strip_ansi(raw_pane_text).replace("\r", "\n")
+    non_empty = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    return any(_PAGER_ACTIVE_LINE_RE.match(ln) for ln in non_empty[-6:])
+
+
 def sanitize_ssh_capture(raw_pane_text: str) -> str:
-    """Drop credential-bearing lines and scrub secrets + injection tokens from SSH scrollback."""
+    """Drop credential-bearing lines, pager footers, and scrub secrets + injection tokens from SSH scrollback."""
     from core.safety.scrubber import scrub, strip_prompt_injection_markers
 
     if not raw_pane_text:
         return ""
-    raw_lines = strip_ansi(raw_pane_text).replace("\r", "").splitlines()
+    raw_lines = strip_ansi(fold_vt100_line_edits(raw_pane_text)).replace("\r", "").splitlines()
+    raw_lines = [line for line in raw_lines if not _PAGER_FOOTER_LINE_RE.match(line.strip())]
     pem_scrubbed = _redact_pem_lines(raw_lines)
     kept = [
         line if line == "[REDACTED_PRIVATE_KEY]" else ("[REDACTED_CREDENTIAL_LINE]" if _SSH_SECRET_LINE_RE.search(line) else line)
@@ -158,7 +177,7 @@ def detect_panos_prompt_mode(pane_tail: str) -> Optional[str]:
         return None
     last = non_empty[-1]
     low = last.lower()
-    if "--more--" in low or "password:" in low:
+    if "--more--" in low or "password:" in low or _PAGER_ACTIVE_LINE_RE.match(low.strip()):
         return None
     m_tail = _PANOS_PROMPT_TAIL_RE.search(last)
     if not m_tail:
