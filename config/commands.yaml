@@ -31,13 +31,13 @@ ha_deep_audit:
     - "show high-availability all"
 
 userid_infrastructure_health:
-  description: "Audit User-ID server monitors, agents, group list, and IP-to-user mappings"
+  description: "Audit User-ID server monitors, agents, group list, and mapping statistics"
   type: "macro"
   commands:
     - 'show user server-monitor state "all"'
     - 'show user user-id-agent state "all"'
     - "show user group list"
-    - "show user ip-user-mapping all"
+    - "show user user-id-agent statistics"
 
 app_telemetry:
   description: "Audit session summary and running application settings"
@@ -201,17 +201,17 @@ vpn_tunnel_interface:
   cmd: "show vpn tunnel"
 
 gp_current_users:
-  description: "Show currently connected GlobalProtect users"
+  description: "Show currently connected GlobalProtect users (HITL confirmation required)"
   cmd: "show global-protect-gateway current-user"
 
 gp_history:
-  description: "Show previous GlobalProtect user connections"
+  description: "Show previous GlobalProtect user connections (HITL confirmation required)"
   cmd: "show global-protect-gateway previous-user"
 
 # --- USER-ID ---
 
 user_ip_mapping:
-  description: "Show all IP-to-User mappings"
+  description: "Show all IP-to-User mappings (HITL confirmation required)"
   cmd: "show user ip-user-mapping all"
 
 check_user_ip:

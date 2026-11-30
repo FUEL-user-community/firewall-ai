@@ -25,6 +25,7 @@ _PUBLIC_ENV_ALLOWLIST = frozenset({
     "PANOS_HOSTNAME",
     "PANOS_SSH_USER",
     "PANOS_VERIFY_SSL",
+    "PANOS_SSL_VERIFY",
     "PANOS_SSL_CERT_PATH",
     "PANOS_SSL_FINGERPRINT",
     "GEMINI_MODEL",
@@ -43,18 +44,27 @@ _PUBLIC_ENV_ALLOWLIST = frozenset({
     "NEO_PAGER",
 })
 
-_SECRET_NAME_TOKENS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "PHASH", "CREDENTIAL")
+_SECRET_NAME_TOKENS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "PHASH", "CREDENTIAL")
+_SECRET_WORD_TOKENS = frozenset({"PASS", "PWD", "PSK", "AUTH", "JWT"})
+_PROXY_ENV_NAMES = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY"})
 
 
 def _is_secret_env_name(env_name: str) -> bool:
     up = env_name.upper()
     if up in ("SCRUBBER_SEED", "SANITIZER_SEED"):
         return True
-    if up in _PUBLIC_ENV_ALLOWLIST or up.startswith("PANOS_HOSTNAME_") or up.startswith("PANOS_SSL_FINGERPRINT_"):
+    if (
+        up in _PUBLIC_ENV_ALLOWLIST
+        or up in ("PWD", "OLDPWD")
+        or up.startswith("PANOS_HOSTNAME_")
+        or up.startswith("PANOS_SSL_FINGERPRINT_")
+    ):
         return False
+    if up in _PROXY_ENV_NAMES:
+        return "@" in (os.environ.get(env_name) or "")
     if any(tok in up for tok in _SECRET_NAME_TOKENS):
         return True
-    return "PASS" in re.split(r"[_-]+", up)
+    return bool(_SECRET_WORD_TOKENS.intersection(re.split(r"[_-]+", up)))
 
 
 def get_env_or_sealed(key: str, default: Optional[str] = None) -> Optional[str]:
@@ -97,6 +107,8 @@ def seal_runtime_secrets(extra_files: tuple[Path, ...] = ()) -> int:
 
     repo_root = Path(__file__).resolve().parent.parent.parent
     enforce_secret_file_permissions(
+        Path.cwd() / ".env",
+        Path.cwd() / "config" / "devices.yaml",
         repo_root / ".env",
         repo_root / "config" / "devices.yaml",
         *extra_files,
@@ -135,6 +147,9 @@ class DotenvSecretsProvider:
                 f"Secret '{key}' not found in sealed vault or environment variables. "
                 f"Add {normalized_key}=your-value to your .env file."
             )
+        from core.safety.scrubber import register_runtime_secret
+
+        register_runtime_secret(val)
         return val
 
 

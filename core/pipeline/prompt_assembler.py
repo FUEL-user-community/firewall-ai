@@ -15,7 +15,7 @@ import yaml
 logger = logging.getLogger(__name__)
 
 _PROMPTS_PATH = Path(__file__).resolve().parent.parent.parent / "config" / "prompts.yaml"
-_EXPECTED_PROMPTS_SHA = "1f8215a394fa65edfd48a8e74fb141dd6e357b27c51d2a23b54c45ed5601778d"
+_EXPECTED_PROMPTS_SHA = "fa7104e1648874853b80419207b27dd624dcd1d9674386d711040948e5c7c0cc"
 
 PROMPT_ASSEMBLY_ORDER = (
     "voice_and_workflow",
@@ -65,10 +65,10 @@ def build_circuit_breaker_reflection_prompt(reason: str) -> str:
     )
 
 
-def verify_prompt_integrity(path: Optional[Path] = None) -> None:
-    """Fail-closed if `config/prompts.yaml` does not match the pinned SHA-256 checksum."""
+def verify_prompt_integrity(path: Optional[Path] = None) -> str:
+    """Fail-closed if `config/prompts.yaml` does not match `_EXPECTED_PROMPTS_SHA`; returns verified UTF-8 text."""
     target = path or _PROMPTS_PATH
-    expected_sha = (os.getenv("NEO_PROMPTS_SHA_OVERRIDE") or _EXPECTED_PROMPTS_SHA).strip().lower()
+    expected_sha = _EXPECTED_PROMPTS_SHA.strip().lower()
     if not expected_sha or set(expected_sha) == {"0"}:
         raise RuntimeError("CRITICAL: Prompt integrity SHA is unset.")
     raw_bytes = target.read_bytes()
@@ -78,28 +78,27 @@ def verify_prompt_integrity(path: Optional[Path] = None) -> None:
         raise RuntimeError(
             f"CRITICAL: prompts.yaml checksum mismatch. Expected: {expected_sha[:16]}... Got: {actual_sha[:16]}..."
         )
+    return raw_bytes.decode("utf-8")
 
 
 def load_system_prompt(persona: str = "neo") -> str:
-    """Verify, parse, and assemble all 3 required sections of `config/prompts.yaml`."""
+    """Verify, parse (from verified bytes with zero TOCTOU), and assemble `config/prompts.yaml`."""
     if not _PROMPTS_PATH.exists():
         raise FileNotFoundError(f"CRITICAL: System prompt config missing at {_PROMPTS_PATH}.")
 
-    verify_prompt_integrity(_PROMPTS_PATH)
+    verified_text = verify_prompt_integrity(_PROMPTS_PATH)
+    try:
+        data = yaml.safe_load(verified_text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"CRITICAL: YAML parse error in {_PROMPTS_PATH}: {exc}") from exc
 
-    with open(_PROMPTS_PATH, "r", encoding="utf-8") as f:
-        try:
-            data = yaml.safe_load(f)
-        except yaml.YAMLError as exc:
-            raise ValueError(f"CRITICAL: YAML parse error in {_PROMPTS_PATH}: {exc}") from exc
-
-    if persona not in data:
+    if not isinstance(data, dict) or persona not in data or not isinstance(data[persona], dict):
         raise KeyError(f"CRITICAL: Persona '{persona}' not found in {_PROMPTS_PATH}.")
 
     persona_data = data[persona]
     assembled = []
     for key in PROMPT_ASSEMBLY_ORDER:
-        if key not in persona_data:
+        if key not in persona_data or not isinstance(persona_data[key], str):
             raise KeyError(f"CRITICAL: Required section '{key}' missing from persona '{persona}'.")
         assembled.append(persona_data[key].strip())
 
@@ -128,50 +127,57 @@ _devices_lock = threading.Lock()
 
 
 def _resolve_devices_config_path() -> Path:
-    """Prefer CWD `config/devices.yaml` when present so standalone installs work outside repo root."""
-    cwd_cfg = Path.cwd() / "config" / "devices.yaml"
-    if cwd_cfg.exists():
-        return cwd_cfg
+    """Resolve `devices.yaml` from explicit `NEO_DEVICES_CONFIG` env override or pinned package config."""
+    explicit = (os.getenv("NEO_DEVICES_CONFIG") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
     return _DEVICES_CONFIG_PATH
 
 
 def load_devices_config() -> dict:
-    """Load `devices.yaml` with mtime caching."""
+    """Load `devices.yaml` with locked mtime caching."""
     global _devices_cache, _devices_cached_path, _devices_last_mtime
     cfg_path = _resolve_devices_config_path()
-    if not cfg_path.exists():
-        return {}
-    try:
-        current_mtime = cfg_path.stat().st_mtime
-        if current_mtime != _devices_last_mtime or cfg_path != _devices_cached_path:
-            with _devices_lock:
-                if current_mtime != _devices_last_mtime or cfg_path != _devices_cached_path:
-                    with open(cfg_path, "r", encoding="utf-8") as f:
-                        _devices_cache = yaml.safe_load(f) or {}
-                    _devices_cached_path = cfg_path
-                    _devices_last_mtime = current_mtime
-        return _devices_cache
-    except Exception as exc:
-        logger.warning(f"[FLEET] Error reading devices config: {exc}")
-        return _devices_cache
+    with _devices_lock:
+        if not cfg_path.exists():
+            _devices_cache = {}
+            _devices_cached_path = None
+            _devices_last_mtime = 0.0
+            return {}
+        try:
+            current_mtime = cfg_path.stat().st_mtime
+            if current_mtime != _devices_last_mtime or cfg_path != _devices_cached_path:
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    loaded = yaml.safe_load(f) or {}
+                _devices_cache = loaded if isinstance(loaded, dict) else {}
+                _devices_cached_path = cfg_path
+                _devices_last_mtime = current_mtime
+            return dict(_devices_cache)
+        except Exception as exc:
+            logger.warning(f"[FLEET] Error reading devices config: {exc}")
+            return dict(_devices_cache) if isinstance(_devices_cache, dict) else {}
 
 
 def build_fleet_context() -> str:
     """Build compact managed-device inventory string for per-turn model grounding."""
     try:
+        from core.safety.scrubber import scrub, strip_prompt_injection_markers
+
         data = load_devices_config()
         if not data and not _resolve_devices_config_path().exists():
             return "FLEET_INVENTORY: Single device mode (no devices.yaml found)."
 
-        firewalls = data.get("firewalls", {}) if data else {}
-        if not firewalls:
+        firewalls = data.get("firewalls", {}) if isinstance(data, dict) else {}
+        if not isinstance(firewalls, dict) or not firewalls:
             return "FLEET_INVENTORY: No firewalls configured."
 
         lines = ["FLEET_INVENTORY: Managed devices:"]
         for name, info in firewalls.items():
-            label = info.get("label", "")
-            marker = " <- DEFAULT" if info.get("default", False) else ""
-            lines.append(f"  - {name}: {label}{marker}")
+            info_dict = info if isinstance(info, dict) else {}
+            safe_name = strip_prompt_injection_markers(scrub(str(name))).replace("\n", " ")[:64]
+            safe_label = strip_prompt_injection_markers(scrub(str(info_dict.get("label", "")))).replace("\n", " ")[:120]
+            marker = " <- DEFAULT" if info_dict.get("default", False) else ""
+            lines.append(f"  - {safe_name}: {safe_label}{marker}")
         lines.append('Use target_device="<alias>" in tool calls to target a specific device.')
         return "\n".join(lines)
     except Exception as exc:
@@ -181,8 +187,8 @@ def build_fleet_context() -> str:
 
 def resolve_target_device(user_query: str, explicit_device: Optional[str] = None) -> Optional[str]:
     """Resolve target firewall alias from explicit flag or word-boundary match in `user_query`."""
-    if explicit_device:
-        return explicit_device
+    if explicit_device and explicit_device.strip():
+        return explicit_device.strip()
     try:
         fw_dict = load_devices_config().get("firewalls", {})
         low_q = (user_query or "").lower()

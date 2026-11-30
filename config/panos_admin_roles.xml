@@ -1,47 +1,44 @@
 <!--
   PAN-OS Least-Privilege Admin Role Configuration for NEO
-  Target XPath: /config/shared/admin-role
+  Target XPath (action=set): /config/shared/admin-role
 
   PAN-OS XML-API RBAC Realities (Enforced by mgmtsrvr):
     1. Recommended full read-only role: built-in `devicereader`
-       PAN-OS's native built-in `devicereader` role is the only role that grants `type=op`,
-       `type=log`, `type=report`, and read-only `type=config&action=get` while strictly
-       denying `set`/`edit`/`delete`/`commit`/`import`/`userid`.
-       (Custom `<admin-role>` profiles use a single `<xmlapi><config>` toggle that governs
-       BOTH `action=get` and `action=set/delete`.)
+       PAN-OS's built-in `devicereader` role grants `type=op`, `type=log`, `type=report`,
+       and read-only `type=config&action=get` (hiding admin accounts/password profiles)
+       while denying config writes and commits on `mgmtsrvr`.
 
-    2. Strict operational/log custom role (no config reads): `neo-ops-readonly`
-       If config-tree inspection (`get_live_config` / `inspect_app_id`) is not needed, this
-       custom role permits `op`, `log`, and `report` queries while disabling `config`,
-       `commit`, `import`, `export`, and `userid`.
+    2. Strict operational/log custom role (no config/WebUI/REST/CLI access): `neo-ops-readonly`
+       Disables `config`, `commit`, `import`, `export`, `user-id`, WebUI, REST API, and CLI (`cmd=none`).
+       Caveat: on PAN-OS, custom `<xmlapi><op>enable</op>` does not restrict individual `type=op`
+       verbs at `mgmtsrvr`; client-side `CommandFilter` enforces NEO's read-only op boundary.
 -->
-<admin-role>
-  <entry name="neo-ops-readonly">
-    <role>
-      <device>
-        <webui>
-          <policies>read-only</policies>
-          <objects>read-only</objects>
-          <network>read-only</network>
-          <device>read-only</device>
-        </webui>
-        <xmlapi>
-          <log>enable</log>
-          <report>enable</report>
-          <config>disable</config>
-          <op>enable</op>
-          <commit>disable</commit>
-          <import>disable</import>
-          <export>disable</export>
-          <userid>disable</userid>
-        </xmlapi>
-        <restapi>
-          <policies>read-only</policies>
-          <objects>read-only</objects>
-          <network>read-only</network>
-          <device>read-only</device>
-        </restapi>
-      </device>
-    </role>
-  </entry>
-</admin-role>
+<entry name="neo-ops-readonly">
+  <role>
+    <device>
+      <webui>
+        <policies>disable</policies>
+        <objects>disable</objects>
+        <network>disable</network>
+        <device>disable</device>
+      </webui>
+      <xmlapi>
+        <log>enable</log>
+        <report>enable</report>
+        <config>disable</config>
+        <op>enable</op>
+        <commit>disable</commit>
+        <import>disable</import>
+        <export>disable</export>
+        <user-id>disable</user-id>
+      </xmlapi>
+      <restapi>
+        <policies>disable</policies>
+        <objects>disable</objects>
+        <network>disable</network>
+        <device>disable</device>
+      </restapi>
+      <cmd>none</cmd>
+    </device>
+  </role>
+</entry>

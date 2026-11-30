@@ -7,7 +7,7 @@ before executing XML-API calls.
 
 import ipaddress
 import re
-from typing import Optional
+from typing import Optional, Union
 
 from pydantic import BaseModel, field_validator
 
@@ -15,34 +15,54 @@ _FQDN_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.\-]+$")
 _PREFIX_RE = re.compile(r"^[^/]+/\d{1,3}$")
 
 
-def _validate_address(v: str, *, allow_cidr: bool, allow_any: bool = True) -> str:
+def _validate_address(v: str, *, allow_cidr: bool, allow_any: bool = True, allow_fqdn: bool = True) -> str:
     """Validate host IP, CIDR prefix (rejecting dotted masks), FQDN, or `'any'`."""
-    if allow_any and v in ("any", ""):
-        return v
+    s = (v or "").strip()
+    if allow_any and s in ("any", ""):
+        return s
     try:
-        ipaddress.ip_address(v)
-        return v
+        ipaddress.ip_address(s)
+        return s
     except ValueError:
         pass
-    if allow_cidr and _PREFIX_RE.match(v):
+    if allow_cidr and _PREFIX_RE.match(s):
         try:
-            ipaddress.ip_network(v, strict=False)
-            return v
+            ipaddress.ip_network(s, strict=False)
+            return s
         except ValueError:
             pass
-    # Reject malformed all-numeric strings (e.g. 10.0.0.256) instead of treating them as FQDNs.
-    if "/" not in v and _FQDN_RE.match(v) and not re.fullmatch(r"[\d.]+", v):
-        return v
-    kind = "IP address, CIDR (a.b.c.d/nn), FQDN" if allow_cidr else "single IP address, FQDN"
+    # Reject bare host labels without '.', CIDR slashes, or malformed numeric strings (e.g. 10.0.0.256).
+    if allow_fqdn and "/" not in s and "." in s and _FQDN_RE.match(s) and not re.fullmatch(r"[\d.]+", s):
+        return s
+    parts = ["single IP address"]
+    if allow_cidr:
+        parts.append("CIDR (a.b.c.d/nn)")
+    if allow_fqdn:
+        parts.append("FQDN")
+    kind = ", ".join(parts)
     suffix = " or 'any'" if allow_any else ""
     raise ValueError(f"'{v}' is not a valid {kind}{suffix}")
+
+
+def _coerce_opt_str(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    s = str(v).strip()
+    return s or None
+
+
+def _coerce_port_or_proto(v: Optional[Union[str, int]], default: str) -> str:
+    if v is None:
+        return default
+    s = str(v).strip()
+    return s or default
 
 
 class TestSecurityPolicyArgs(BaseModel):
     source: str
     destination: str
-    port: str
-    protocol: str = "6"
+    port: Optional[Union[str, int]] = "443"
+    protocol: Optional[Union[str, int]] = "6"
     from_zone: Optional[str] = None
     to_zone: Optional[str] = None
     application: Optional[str] = None
@@ -53,13 +73,29 @@ class TestSecurityPolicyArgs(BaseModel):
     def validate_ip_or_any(cls, v: str) -> str:
         return _validate_address(v, allow_cidr=False)
 
+    @field_validator("port", mode="before")
+    @classmethod
+    def coerce_port(cls, v: Optional[Union[str, int]]) -> str:
+        return _coerce_port_or_proto(v, "443")
+
+    @field_validator("protocol", mode="before")
+    @classmethod
+    def coerce_protocol(cls, v: Optional[Union[str, int]]) -> str:
+        return _coerce_port_or_proto(v, "6")
+
+    @field_validator("from_zone", "to_zone", "application", "target_device")
+    @classmethod
+    def strip_opts(cls, v: Optional[str]) -> Optional[str]:
+        return _coerce_opt_str(v)
+
 
 class TestNatPolicyArgs(BaseModel):
     source: str
     destination: str
-    port: str
-    protocol: str = "6"
+    port: Optional[Union[str, int]] = "443"
+    protocol: Optional[Union[str, int]] = "6"
     from_zone: Optional[str] = None
+    to_zone: Optional[str] = None
     to_interface: Optional[str] = None
     target_device: Optional[str] = None
 
@@ -68,12 +104,27 @@ class TestNatPolicyArgs(BaseModel):
     def validate_ip_or_any(cls, v: str) -> str:
         return _validate_address(v, allow_cidr=False)
 
+    @field_validator("port", mode="before")
+    @classmethod
+    def coerce_port(cls, v: Optional[Union[str, int]]) -> str:
+        return _coerce_port_or_proto(v, "443")
+
+    @field_validator("protocol", mode="before")
+    @classmethod
+    def coerce_protocol(cls, v: Optional[Union[str, int]]) -> str:
+        return _coerce_port_or_proto(v, "6")
+
+    @field_validator("from_zone", "to_zone", "to_interface", "target_device")
+    @classmethod
+    def strip_opts(cls, v: Optional[str]) -> Optional[str]:
+        return _coerce_opt_str(v)
+
 
 class TestPacketWalkArgs(BaseModel):
     source: str
     destination: str
-    port: str = "443"
-    protocol: str = "6"
+    port: Optional[Union[str, int]] = "443"
+    protocol: Optional[Union[str, int]] = "6"
     from_zone: Optional[str] = None
     to_zone: Optional[str] = None
     application: Optional[str] = None
@@ -82,8 +133,23 @@ class TestPacketWalkArgs(BaseModel):
 
     @field_validator("source", "destination")
     @classmethod
-    def validate_ip_or_any(cls, v: str) -> str:
-        return _validate_address(v, allow_cidr=False)
+    def validate_single_ip(cls, v: str) -> str:
+        return _validate_address(v, allow_cidr=False, allow_any=False, allow_fqdn=False)
+
+    @field_validator("port", mode="before")
+    @classmethod
+    def coerce_port(cls, v: Optional[Union[str, int]]) -> str:
+        return _coerce_port_or_proto(v, "443")
+
+    @field_validator("protocol", mode="before")
+    @classmethod
+    def coerce_protocol(cls, v: Optional[Union[str, int]]) -> str:
+        return _coerce_port_or_proto(v, "6")
+
+    @field_validator("from_zone", "to_zone", "application", "virtual_router", "target_device")
+    @classmethod
+    def strip_opts(cls, v: Optional[str]) -> Optional[str]:
+        return _coerce_opt_str(v)
 
 
 class GetLiveConfigArgs(BaseModel):
@@ -94,9 +160,10 @@ class GetLiveConfigArgs(BaseModel):
     @field_validator("xpath")
     @classmethod
     def validate_xpath(cls, v: str) -> str:
-        if not v.startswith("/"):
+        clean = (v or "").strip()
+        if not clean.startswith("/"):
             raise ValueError(f"xpath must start with '/', got: '{v}'")
-        return v
+        return clean
 
     @field_validator("scope")
     @classmethod
@@ -105,6 +172,11 @@ class GetLiveConfigArgs(BaseModel):
         if clean not in ("running", "candidate"):
             raise ValueError(f"Invalid scope '{v}'. Must be 'running' or 'candidate'.")
         return clean
+
+    @field_validator("target_device")
+    @classmethod
+    def strip_target(cls, v: Optional[str]) -> Optional[str]:
+        return _coerce_opt_str(v)
 
 
 class ExecuteLogQueryArgs(BaseModel):
@@ -116,6 +188,7 @@ class ExecuteLogQueryArgs(BaseModel):
     @field_validator("log_type")
     @classmethod
     def validate_log_type(cls, v: str) -> str:
+        clean = (v or "").strip().lower()
         valid = {
             "traffic",
             "threat",
@@ -134,9 +207,14 @@ class ExecuteLogQueryArgs(BaseModel):
             "auth",
             "decryption",
         }
-        if v.lower() not in valid:
+        if clean not in valid:
             raise ValueError(f"'{v}' not in valid log types: {sorted(valid)}")
-        return v.lower()
+        return clean
+
+    @field_validator("filter_query", "target_device")
+    @classmethod
+    def strip_opts(cls, v: Optional[str]) -> Optional[str]:
+        return _coerce_opt_str(v)
 
 
 class ExecuteOperationalCommandArgs(BaseModel):
@@ -146,12 +224,12 @@ class ExecuteOperationalCommandArgs(BaseModel):
 
     def model_dump(self, *args, **kwargs):
         data = super().model_dump(*args, **kwargs)
-        effective_cmd = data.get("cmd") or data.get("command")
+        effective_cmd = (data.get("cmd") or "").strip() or (data.get("command") or "").strip()
         if not effective_cmd:
             raise ValueError("Operational command ('cmd' or 'command') is required.")
         return {
-            "cmd": effective_cmd.strip(),
-            "target_device": data.get("target_device"),
+            "cmd": effective_cmd,
+            "target_device": _coerce_opt_str(data.get("target_device")),
         }
 
 
@@ -166,14 +244,19 @@ class TestRoutingFibArgs(BaseModel):
         clean = v.strip() if v else ""
         if not clean:
             raise ValueError("IP address cannot be empty.")
-        return _validate_address(clean, allow_cidr=True, allow_any=False)
+        return _validate_address(clean, allow_cidr=True, allow_any=False, allow_fqdn=False)
+
+    @field_validator("virtual_router", "target_device")
+    @classmethod
+    def strip_opts(cls, v: Optional[str]) -> Optional[str]:
+        return _coerce_opt_str(v)
 
 
 class TestPbfPolicyArgs(BaseModel):
     source: str
     destination: str
-    destination_port: Optional[str] = "443"
-    protocol: Optional[str] = "6"
+    destination_port: Optional[Union[str, int]] = "443"
+    protocol: Optional[Union[str, int]] = "6"
     from_zone: Optional[str] = None
     application: Optional[str] = None
     target_device: Optional[str] = None
@@ -182,6 +265,21 @@ class TestPbfPolicyArgs(BaseModel):
     @classmethod
     def validate_ip_or_any(cls, v: str) -> str:
         return _validate_address(v, allow_cidr=False)
+
+    @field_validator("destination_port", mode="before")
+    @classmethod
+    def coerce_port(cls, v: Optional[Union[str, int]]) -> str:
+        return _coerce_port_or_proto(v, "443")
+
+    @field_validator("protocol", mode="before")
+    @classmethod
+    def coerce_protocol(cls, v: Optional[Union[str, int]]) -> str:
+        return _coerce_port_or_proto(v, "6")
+
+    @field_validator("from_zone", "application", "target_device")
+    @classmethod
+    def strip_opts(cls, v: Optional[str]) -> Optional[str]:
+        return _coerce_opt_str(v)
 
 
 TOOL_SCHEMAS = {

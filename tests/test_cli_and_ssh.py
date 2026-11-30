@@ -205,3 +205,247 @@ def test_post_less_pager_prompt_and_capture_hygiene() -> None:
     assert "\x1b>" not in cleaned
     assert "(B" not in cleaned
     assert "lines 1-33" not in cleaned
+
+
+def test_parse_walk_args_flexible_network_syntax() -> None:
+    assert meta_commands.parse_walk_args(["10.0.1.5", "8.8.8.8", "tcp/443"]) == {
+        "source": "10.0.1.5",
+        "destination": "8.8.8.8",
+        "port": "443",
+        "protocol": "6",
+    }
+    assert meta_commands.parse_walk_args(["10.0.1.5", "->", "8.8.8.8", "53/udp"]) == {
+        "source": "10.0.1.5",
+        "destination": "8.8.8.8",
+        "port": "53",
+        "protocol": "17",
+    }
+    assert meta_commands.parse_walk_args(["10.0.1.5", "to", "8.8.8.8", "udp", "53"]) == {
+        "source": "10.0.1.5",
+        "destination": "8.8.8.8",
+        "port": "53",
+        "protocol": "17",
+    }
+    assert meta_commands.parse_walk_args(["10.0.1.5", "8.8.8.8", "icmp"]) == {
+        "source": "10.0.1.5",
+        "destination": "8.8.8.8",
+        "port": "443",
+        "protocol": "1",
+    }
+    assert meta_commands.parse_walk_args(["10.0.1.5", "8.8.8.8", "443", "6"]) == {
+        "source": "10.0.1.5",
+        "destination": "8.8.8.8",
+        "port": "443",
+        "protocol": "6",
+    }
+    assert meta_commands.parse_walk_args(["10.0.1.5", "?"]) is None
+    assert meta_commands.parse_walk_args(["?"]) is None
+
+
+def test_handle_macro_unique_prefix_ambiguous_and_question(monkeypatch, capsys) -> None:
+    emitted = []
+    monkeypatch.setattr(meta_commands, "_emit_or_page", lambda txt: emitted.append(txt))
+
+    import core.panos.ops as ops_mod
+
+    monkeypatch.setattr(ops_mod, "execute_operational_command", lambda cmd, target_device=None: f"op:{cmd}")
+
+    fake_brain = SimpleNamespace(
+        keeper=SimpleNamespace(
+            commands={
+                "vpn_comprehensive_status": {"type": "macro", "description": "VPN", "commands": ["show vpn flow"]},
+                "ha_deep_audit": {"type": "macro", "description": "HA", "commands": ["show high-availability state"]},
+                "hardware_telemetry": {"type": "macro", "description": "HW", "commands": ["show system info"]},
+            }
+        )
+    )
+
+    meta_commands._handle_macro(["macro", "vpn"], fake_brain, target_device="fw1")
+    assert any("op:show vpn flow" in item for item in emitted)
+
+    emitted.clear()
+    meta_commands._handle_macro(["macro", "h"], fake_brain, target_device="fw1")
+    out = capsys.readouterr().out
+    assert "Ambiguous macro 'h'" in out
+    assert "ha_deep_audit" in out and "hardware_telemetry" in out
+
+    meta_commands._handle_macro(["macro", "?"], fake_brain, target_device="fw1")
+    assert any("AVAILABLE MACROS (3)" in item for item in emitted)
+
+
+def test_question_mark_reflex_status_and_unknown_passthrough(capsys) -> None:
+    fake_brain = SimpleNamespace(
+        tools=[object(), object()],
+        policy=SimpleNamespace(mode="READ_ONLY"),
+        keeper=SimpleNamespace(commands={}),
+        reset_resident_session=lambda: None,
+        get_resident_memory_snapshot=lambda: [{"operator": "hi"}],
+    )
+    state_box = {
+        "last_result": {"receipts": [{"tool": "system_info"}]},
+        "runtime_meta": {"target": "fw-hq (192.168.1.254)", "purged_count": 3, "tls_unverified": False},
+    }
+
+    for cmd in ("?", "", "walk ?", "delta ?", "raw ?", "export ?", "status"):
+        assert meta_commands._dispatch_shared_meta_command(cmd, fake_brain, state_box, symbiotic=True) is True
+
+    out = capsys.readouterr().out
+    assert "NEO Quick Reference" in out
+    assert "Usage: walk" in out
+    assert "Usage: delta" in out
+    assert "Usage: raw" in out
+    assert "Usage: export" in out
+    assert "NEO Runtime Status" in out
+    assert "fw-hq (192.168.1.254)" in out
+
+    # Typo-to-LLM must remain allowed (no local typo blocker).
+    assert meta_commands._dispatch_shared_meta_command("profiel", fake_brain, state_box, symbiotic=True) is False
+
+
+def test_execute_dual_plane_turn_empty_pipe_vs_concurrent(monkeypatch) -> None:
+    import neo_cli
+
+    captured_turns = []
+    monkeypatch.setattr(neo_cli, "drain_pty_ssh_command", lambda _fd, echo_stdout=True: "uptime: 1d")
+    monkeypatch.setattr(neo_cli, "_maybe_sp3_overlay", lambda _cmd, _dev: "")
+    monkeypatch.setattr(
+        neo_cli,
+        "_execute_brain_turn",
+        lambda _brain, query, target_device=None, ssh_context="": captured_turns.append((query, ssh_context))
+        or {"verdict": "ok", "receipts": [], "reasoning": [], "trace_id": "t1"},
+    )
+
+    state_box = {"last_result": {}}
+    neo_cli.execute_dual_plane_turn(
+        ssh_cmd="show system info",
+        op_char="|",
+        neo_raw_cmd="",
+        master_fd=1,
+        brain=SimpleNamespace(),
+        state_box=state_box,
+        target_device="fw1",
+        ssh_ring_snapshot="",
+    )
+    assert len(captured_turns) == 1
+    assert captured_turns[0][0] == neo_cli.DEFAULT_PIPE_ANALYSIS_QUERY
+    assert "uptime: 1d" in captured_turns[0][1]
+
+    captured_turns.clear()
+    neo_cli.execute_dual_plane_turn(
+        ssh_cmd="show system info",
+        op_char="+",
+        neo_raw_cmd="",
+        master_fd=1,
+        brain=SimpleNamespace(),
+        state_box=state_box,
+        target_device="fw1",
+        ssh_ring_snapshot="",
+    )
+    assert captured_turns == []
+
+
+def test_build_completion_candidates_repl_ssh_and_macros() -> None:
+    macros = ["vpn_comprehensive_status", "ha_deep_audit", "hardware_telemetry"]
+    assert meta_commands.build_completion_candidates("/pr", "/pr", macros, prefix="/") == ["/profile"]
+    assert meta_commands.build_completion_candidates("ha", "/macro ha", macros, prefix="/") == [
+        "ha_deep_audit",
+        "hardware_telemetry",
+    ]
+    assert meta_commands.build_completion_candidates("st", "st", macros, prefix="") == ["status"]
+    assert meta_commands.build_completion_candidates("v", "macro v", macros, prefix="") == ["vpn_comprehensive_status"]
+
+
+def test_render_startup_banner_standard_quiet_and_tls(monkeypatch, capsys) -> None:
+    import neo_cli
+
+    fake_brain = SimpleNamespace(policy=SimpleNamespace(mode="READ_ONLY"))
+    monkeypatch.setenv("PANOS_VERIFY_SSL", "false")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.1-pro-preview")
+    monkeypatch.delenv("NEO_QUIET", raising=False)
+
+    neo_cli._render_startup_banner("fw-hq (192.168.1.254)", fake_brain, symbiotic=True, quiet=False)
+    std_out = capsys.readouterr().out
+    assert "NEO · PAN-OS Read-Only" in std_out
+    assert "TLS:UNVERIFIED" in std_out
+    assert "Pipe:" in std_out
+
+    neo_cli._render_startup_banner("fw-hq (192.168.1.254)", fake_brain, symbiotic=True, quiet=True)
+    quiet_out = capsys.readouterr().out
+    assert len(quiet_out.strip().splitlines()) == 1
+    assert "TLS:UNVERIFIED" in quiet_out
+
+
+def test_run_init_wizard_writes_env_without_printing_secrets(monkeypatch, tmp_path, capsys) -> None:
+    import neo_cli
+
+    env_path = tmp_path / ".env"
+    panos_secret = "LUFRPT_TEST_SECRET_DO_NOT_ECHO"
+    gemini_secret = "AIzaTestInitSecretDoNotEcho999"
+
+    inputs = iter(["10.10.10.254", "n"])
+    secrets = iter([panos_secret, gemini_secret])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+    monkeypatch.setattr(neo_cli.getpass, "getpass", lambda _prompt="": next(secrets))
+
+    rc = neo_cli._run_init_wizard(env_path=env_path, run_check=False)
+    out = capsys.readouterr().out
+
+    assert rc == 0
+    written = env_path.read_text(encoding="utf-8")
+    assert "PANOS_HOSTNAME=10.10.10.254" in written
+    assert f"PANOS_API_KEY={panos_secret}" in written
+    assert f"GEMINI_API_KEY={gemini_secret}" in written
+    assert "PANOS_VERIFY_SSL=false" in written
+    assert panos_secret not in out
+    assert gemini_secret not in out
+
+
+def test_w5_ssh_validation_meta_dispatch_vt100_and_pty_pager(monkeypatch, tmp_path) -> None:
+    import select
+    import threading
+    import pytest
+    from core.cli import meta_commands, parsers, pty_ops
+
+    with pytest.raises(ValueError):
+        parsers.validate_ssh_target("-oProxyCommand=evil")
+    argv = parsers.build_hardened_ssh_argv("admin@10.0.0.1", ssh_port=2222)
+    assert "--" in argv and argv[-1] == "admin@10.0.0.1"
+
+    assert meta_commands.is_meta_command("export logs not working", symbiotic=True) is False
+    assert meta_commands.is_meta_command("export audit.md", symbiotic=True) is True
+    assert meta_commands.is_meta_command("walk me through this", symbiotic=True) is False
+    assert meta_commands.is_meta_command("walk 10.0.0.1 8.8.8.8 443", symbiotic=True) is True
+    assert meta_commands.is_meta_command("diff between 1 and 2", symbiotic=True) is False
+    assert meta_commands.is_meta_command("why is peer down", symbiotic=True) is False
+    assert meta_commands.parse_effort_prefix("/deep why is BGP down") == ("deep", "why is BGP down")
+    assert meta_commands.parse_effort_prefix("/quick check interfaces") == ("quick", "check interfaces")
+
+    # Anchored prompt detection ignores <user@host> in MOTD output lines.
+    assert parsers.detect_panos_prompt_mode("Welcome admin@fw>\nnormal line") is None
+    assert parsers.detect_panos_prompt_mode("output line\nadmin@fw> ") == "op"
+    assert parsers.fold_vt100_line_edits("abcd\x08\x08") == "abcd"
+    assert parsers.fold_vt100_line_edits("shox\x08 \x08") == "sho"
+
+    # Single arrow CSI bypasses coalesce wait; _drain_pty_loop handles lines X-Y, (END), and abort_event.
+    assert pty_ops.coalesce_pty_stdin_burst(0, b"\x1b[A") == b"\x1b[A"
+    sent_writes = []
+    chunks = iter([b"line1\nlines 1-24 ", b"line2\n(END) ", b"admin@fw> "])
+    monkeypatch.setattr(select, "select", lambda r, _w, _x, _t=None: (r, [], []))
+    monkeypatch.setattr(pty_ops.os, "read", lambda _fd, _n: next(chunks, b""))
+    monkeypatch.setattr(pty_ops, "_safe_pty_write", lambda _fd, data: sent_writes.append(data) or True)
+    out, settled = pty_ops._drain_pty_loop(
+        99,
+        max_wait=2.0,
+        stop_fn=lambda tail: parsers.detect_panos_prompt_mode(tail) is not None,
+        more_reply_fn=lambda _p: b" ",
+    )
+    assert settled is True and b" " in sent_writes and b"q" in sent_writes and "line1" in out
+
+    ev = threading.Event()
+    ev.set()
+    _, ab_settled = pty_ops._drain_pty_loop(99, max_wait=2.0, stop_fn=lambda _t: False, abort_event=ev)
+    assert ab_settled is False
+
+    secret_out = tmp_path / "export.md"
+    assert meta_commands._write_private_file(secret_out, "ok\n", interactive_overwrite=False) is True
+    assert secret_out.read_text(encoding="utf-8") == "ok\n"

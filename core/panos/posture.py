@@ -40,18 +40,31 @@ def _get_pool() -> PanOSClientPool:
     return PanOSClientPool.get_instance()
 
 
+def _canonical_profile_key(target_device: Optional[str]) -> str:
+    """Resolve `None` / `'default'` aliases to the pool's canonical lowercased device key."""
+    raw = (target_device or "").strip()
+    if not raw or raw.lower() == "default":
+        try:
+            default_dev = getattr(_get_pool(), "_default_device", None)
+            if isinstance(default_dev, str) and default_dev.strip():
+                raw = default_dev.strip()
+        except Exception as exc:
+            logger.debug(f"[Posture] Canonical profile key fallback: {exc}")
+    return (raw or "default").lower()
+
+
 def clear_device_profile_cache(target_device: Optional[str] = None) -> None:
     """Clear cached `get_device_profile` entries (single target alias or entire cache)."""
     with _PROFILE_CACHE_LOCK:
         if target_device is None:
             _PROFILE_CACHE.clear()
         else:
-            key = (target_device or "default").strip() or "default"
+            key = _canonical_profile_key(target_device)
             _PROFILE_CACHE.pop(key, None)
 
 
-def _parse_panos_date(raw_time: str) -> date:
-    """Parse PAN-OS clock string into a `date`, falling back to current UTC date."""
+def _parse_panos_date(raw_time: str) -> Optional[date]:
+    """Parse PAN-OS clock string into a `date`, returning `None` if unavailable."""
     txt = (raw_time or "").strip()
     if txt:
         if m := re.search(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", txt):
@@ -64,31 +77,56 @@ def _parse_panos_date(raw_time: str) -> date:
                 return datetime.strptime(f"{m.group(1)} {int(m.group(2))} {m.group(3)}", "%b %d %Y").date()
             except ValueError:
                 pass
-    return datetime.now(timezone.utc).date()
+    return None
 
 
 def evaluate_panos_eol(sw_version: str, device_time_str: str = "") -> Dict[str, Any]:
-    """Evaluate PAN-OS `major.minor` End-of-Life status against device clock (or UTC today)."""
+    """Evaluate PAN-OS `major.minor` End-of-Life status against host UTC today (with drift check)."""
     ver = (sw_version or "").strip()
-    m = re.match(r"^(\d+\.\d+)", ver)
-    branch = m.group(1) if m else ""
+    m = re.match(r"^(\d+)\.(\d+)", ver)
+    branch = f"{m.group(1)}.{m.group(2)}" if m else ""
+    host_today = datetime.now(timezone.utc).date()
+    dev_dt = _parse_panos_date(device_time_str)
+    drift_warn = None
+    if dev_dt is not None and abs((dev_dt - host_today).days) > 2:
+        drift_warn = (
+            f"Device clock ({dev_dt.isoformat()}) differs from host UTC ({host_today.isoformat()}) "
+            "by >2 days; EoL evaluated using host UTC."
+        )
+
     eol_str = _PANOS_EOL_DATES.get(branch)
     if not eol_str:
-        return {
+        if m and (int(m.group(1)), int(m.group(2))) < (8, 1):
+            out = {
+                "branch": branch,
+                "eol_date": "pre-2022-03-01",
+                "is_eol": True,
+                "status": f"EOL (legacy branch {branch} < 8.1)",
+            }
+            if drift_warn:
+                out["clock_drift_warning"] = drift_warn
+            return out
+        out = {
             "branch": branch or "unknown",
             "eol_date": "unknown",
             "is_eol": False,
             "status": "unknown",
         }
+        if drift_warn:
+            out["clock_drift_warning"] = drift_warn
+        return out
+
     eol_dt = date.fromisoformat(eol_str)
-    ref_dt = _parse_panos_date(device_time_str)
-    is_eol = ref_dt > eol_dt
-    return {
+    is_eol = host_today > eol_dt
+    out = {
         "branch": branch,
         "eol_date": eol_str,
         "is_eol": is_eol,
         "status": f"EOL (ended {eol_str})" if is_eol else f"supported (until {eol_str})",
     }
+    if drift_warn:
+        out["clock_drift_warning"] = drift_warn
+    return out
 
 _VALID_HIT_COUNT_STYLES = frozenset({
     "security",
@@ -121,6 +159,17 @@ def parse_predefined_app_xml(xml_text: str, app_name: str = "") -> Optional[Dict
     raw_ports: List[str] = [
         m.text.strip() for m in entry.findall("./default/port/member") if m.text and m.text.strip()
     ]
+    ident_ip_proto = (entry.findtext("./default/ident-by-ip-protocol") or "").strip()
+    if ident_ip_proto and ident_ip_proto not in raw_ports:
+        raw_ports.append(f"ip-protocol/{ident_ip_proto}")
+    for icmp_tag in ("ident-by-icmp-type", "ident-by-icmp6-type"):
+        icmp_node = entry.find(f"./default/{icmp_tag}")
+        if icmp_node is not None:
+            itype = (icmp_node.findtext("type") or "").strip()
+            icode = (icmp_node.findtext("code") or "").strip()
+            if itype:
+                label = f"{icmp_tag.replace('ident-by-', '')}:type={itype}" + (f"/code={icode}" if icode else "")
+                raw_ports.append(label)
     depends_on = [m.text.strip() for m in entry.findall("./use-applications/member") if m.text and m.text.strip()]
     implicit_use = [m.text.strip() for m in entry.findall("./implicit-use-applications/member") if m.text and m.text.strip()]
     container_apps = [m.text.strip() for m in entry.findall("./functions/member") if m.text and m.text.strip()]
@@ -152,7 +201,7 @@ def get_device_profile(
     Capture a lean O(1) profile of any PAN-OS firewall (hardware/EoL, HA state, Panorama management,
     pending candidate changes, and optional license summary) using operational XML-API queries only.
     """
-    cache_key = (target_device or "default").strip() or "default"
+    cache_key = _canonical_profile_key(target_device)
     now_ts = time.monotonic()
     if not refresh:
         with _PROFILE_CACHE_LOCK:
@@ -232,28 +281,40 @@ def get_device_profile(
         profile["ha_mode"] = ha_mode
 
     pan_managed = False
+    _INVALID_PANORAMA_VALS = frozenset({"", "none", "0.0.0.0", "n/a", "not configured", "unconfigured"})
     pan_servers: List[str] = []
     pan_st, pan_raw = client.execute_op("show panorama-status")
     if pan_st == 200 and pan_raw and not extract_panos_xml_error(pan_raw):
+        def _valid_pan_srv(raw_srv: str) -> str:
+            cand = (raw_srv or "").strip()
+            low = cand.lower()
+            if not cand or low in _INVALID_PANORAMA_VALS or "not configured" in low or "unconfigured" in low:
+                return ""
+            return cand
+
         try:
             pan_root = fromstring(pan_raw)
             for ent in pan_root.findall(".//entry"):
-                srv = (ent.findtext("server") or ent.attrib.get("name") or "").strip()
+                srv = _valid_pan_srv(ent.findtext("server") or ent.attrib.get("name") or "")
                 conn = (ent.findtext("connected") or "").strip().lower()
-                if srv and "not configured" not in srv.lower():
+                if srv:
                     pan_servers.append(f"{srv} ({'connected' if conn == 'yes' else conn or 'configured'})")
                     pan_managed = True
             if not pan_managed:
                 res_txt = (pan_root.findtext(".//result") or "").strip()
                 for line in res_txt.splitlines():
-                    if "panorama server" in line.lower() and "not configured" not in line.lower():
-                        pan_servers.append(line.split(":", 1)[-1].strip())
-                        pan_managed = True
+                    if "panorama server" in line.lower() and ":" in line:
+                        srv = _valid_pan_srv(line.split(":", 1)[-1])
+                        if srv:
+                            pan_servers.append(srv)
+                            pan_managed = True
         except ET.ParseError:
             for line in pan_raw.splitlines():
-                if "panorama server" in line.lower() and "not configured" not in line.lower():
-                    pan_servers.append(line.split(":", 1)[-1].strip())
-                    pan_managed = True
+                if "panorama server" in line.lower() and ":" in line:
+                    srv = _valid_pan_srv(line.split(":", 1)[-1])
+                    if srv:
+                        pan_servers.append(srv)
+                        pan_managed = True
     profile["panorama_managed"] = "yes" if pan_managed else "no"
     if pan_servers:
         profile["panorama_servers"] = pan_servers[:4]
@@ -377,12 +438,22 @@ def get_telemetry_snapshot(target_device: Optional[str] = None) -> str:
 
         res_status, res_out = client.execute_op("show system resources")
         if res_status == 200 and res_out:
-            matches = re.findall(r"load average:\s*(\d+\.\d+)", res_out)
-            if matches:
-                stats["mgmt_cpu"] = float(matches[0])
-            dp_matches = re.findall(r"Cpu\(s\):\s*(\d+\.\d+)%us", res_out)
-            if dp_matches:
-                stats["data_cpu"] = float(dp_matches[0])
+            load_m = re.search(r"load average:\s*(\d+\.\d+)", res_out)
+            if load_m:
+                stats["mgmt_load_1m"] = float(load_m.group(1))
+            mp_cpu_m = re.search(
+                r"%?Cpu\(s\):\s*(\d+(?:\.\d+)?)\s*(?:%|\s+)us(?:\s*,\s*(\d+(?:\.\d+)?)\s*(?:%|\s+)sy)?",
+                res_out,
+                re.IGNORECASE,
+            )
+            if mp_cpu_m:
+                us_val = float(mp_cpu_m.group(1))
+                sy_val = float(mp_cpu_m.group(2)) if mp_cpu_m.group(2) is not None else 0.0
+                stats["mgmt_cpu"] = round(us_val + sy_val, 1)
+            else:
+                idle_m = re.search(r"%?Cpu\(s\):.*?(\d+(?:\.\d+)?)\s*(?:%|\s+)id\b", res_out, re.IGNORECASE)
+                if idle_m:
+                    stats["mgmt_cpu"] = round(max(0.0, 100.0 - float(idle_m.group(1))), 1)
 
         dp_status, dp_xml = client.execute_op(
             "<show><running><resource-monitor><second><last>1</last></second></resource-monitor></running></show>"
@@ -462,7 +533,7 @@ def inspect_app_id(app_names: str, target_device: Optional[str] = None) -> str:
     except Exception as exc:
         return f"ERROR: [inspect_app_id] Failed to acquire client: {exc}"
 
-    vsys_name = (getattr(client, "vsys", "vsys1") or "vsys1").strip()
+    vsys_name = re.sub(r"[^A-Za-z0-9_.\-]", "", (getattr(client, "vsys", "vsys1") or "vsys1").strip()) or "vsys1"
     records = []
     missing = []
     for app_n in names:
@@ -470,6 +541,7 @@ def inspect_app_id(app_names: str, target_device: Optional[str] = None) -> str:
         xpaths = [
             f"/config/predefined/application/entry[@name='{app_n}']",
             f"/config/predefined/application-container/entry[@name='{app_n}']",
+            f"/config/shared/application/entry[@name='{app_n}']",
             f"/config/devices/entry/vsys/entry[@name='{vsys_name}']/application/entry[@name='{app_n}']",
         ]
         if vsys_name == "vsys1":

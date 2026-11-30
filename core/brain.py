@@ -8,6 +8,7 @@ turn loop.
 
 from dataclasses import dataclass, field
 import logging
+import math
 import os
 import random
 import re
@@ -35,6 +36,7 @@ from core.pipeline.prompt_assembler import (
     build_reality_prompt,
     get_ceiling_directive,
     get_system_prompt,
+    load_devices_config,
     resolve_target_device,
     sanitize_circuit_breaker_reason,
 )
@@ -44,6 +46,7 @@ from core.pipeline.tool_keeper import ToolKeeper
 from core.safety.circuit_breaker import CircuitBreaker, CircuitBreakerError
 from core.safety.hitl import get_hitl_provider, set_hitl_provider
 from core.safety.policy_engine import PolicyEngine
+from core.safety.scrubber import scrub, scrub_registered_secrets, strip_prompt_injection_markers
 
 logger = logging.getLogger(__name__)
 
@@ -52,9 +55,28 @@ DEFAULT_TRACE_ID_LEN = 8
 
 def _get_request_timeout() -> float:
     try:
-        return float(os.getenv("GEMINI_REQUEST_TIMEOUT", "180.0"))
+        val = float(os.getenv("GEMINI_REQUEST_TIMEOUT", "180.0"))
+        if not math.isfinite(val):
+            return 180.0
+        return max(5.0, min(600.0, val))
     except ValueError:
         return 180.0
+
+
+def _canonical_device_key(device: Optional[str]) -> str:
+    """Resolve `None` / `'default'` aliases to the canonical lowercased default firewall key."""
+    raw = (device or "").strip()
+    if raw and raw.lower() != "default":
+        return raw.lower()
+    cfg = load_devices_config()
+    firewalls = cfg.get("firewalls", {}) if isinstance(cfg, dict) else {}
+    if isinstance(firewalls, dict):
+        for name, info in firewalls.items():
+            if isinstance(info, dict) and info.get("default", False):
+                return str(name).strip().lower()
+        if firewalls:
+            return str(next(iter(firewalls))).strip().lower()
+    return "default"
 
 
 @dataclass
@@ -74,6 +96,7 @@ class InvestigationState:
     receipts: List[Dict[str, Any]] = field(default_factory=list)
     user_query: str = ""
     ssh_context: Optional[str] = None
+    sp3_overlay: Optional[str] = None
     target_device: Optional[str] = None
     max_turns: int = MAX_TURNS
 
@@ -184,12 +207,13 @@ class CoreBrain:
         lines = ["<resident_session_memory>"]
         for idx, turn_rec in enumerate(items, 1):
             tools_used = ", ".join(turn_rec.get("tools", [])) or "none"
-            reply_txt = str(turn_rec.get("reply", "") or "")
+            op_txt = strip_prompt_injection_markers(scrub(str(turn_rec.get("operator", "") or "")))
+            reply_txt = strip_prompt_injection_markers(scrub(str(turn_rec.get("reply", "") or "")))
             if idx <= len(items) - 2 and len(reply_txt) > 1200:
                 reply_txt = reply_txt[:1197] + "..."
             lines.append(
                 f"[Exchange {idx}]\n"
-                f"Operator: {turn_rec.get('operator', '')}\n"
+                f"Operator: {op_txt}\n"
                 f"Tools Executed: {tools_used}\n"
                 f"Your Prior Response: {reply_txt}"
             )
@@ -203,101 +227,130 @@ class CoreBrain:
 
     def _update_session_facts(self, device: Optional[str], receipts: list) -> None:
         """Passively extract compact peripheral device facts from `SUCCESS` tool receipts."""
-        if not hasattr(self, "_session_facts") or self._session_facts is None:
-            self._session_facts = {}
-        dev_key = (device or "default").strip() or "default"
-        updates: Dict[str, Any] = {}
-        zones: List[str] = []
+        by_device_updates: Dict[str, Dict[str, Any]] = {}
+        by_device_zones: Dict[str, List[str]] = {}
 
         for rec in receipts or []:
             if rec.get("status") != "success":
                 continue
             raw = str(rec.get("raw_output") or "")
             tool_name = str(rec.get("tool") or "").lower()
+            args = rec.get("args") or {}
+            rec_dev = _canonical_device_key(args.get("target_device") or device)
             if not raw:
                 continue
 
-            if m := re.search(r"(?:sw-version|sw_version|version)\s*:\s*['\"]?([0-9]+\.[0-9]+[^\s'\"]*)", raw, re.IGNORECASE):
+            updates = by_device_updates.setdefault(rec_dev, {})
+            zones = by_device_zones.setdefault(rec_dev, [])
+
+            if m := re.search(r"(?m)^\s*(?:sw[-_]version)\s*:\s*['\"]?([0-9]+\.[0-9]+[^\s'\"]*)", raw, re.IGNORECASE):
                 updates["sw_version"] = m.group(1)
-            if m := re.search(r"\bmodel\s*:\s*['\"]?([A-Za-z0-9._-]+)", raw, re.IGNORECASE):
+            if m := re.search(r"(?m)^\s*model\s*:\s*['\"]?([A-Za-z0-9._-]+)", raw, re.IGNORECASE):
                 updates["model"] = m.group(1).strip()
             if tool_name == "license_info":
                 updates["licenses_verified"] = "yes"
             if tool_name == "get_device_profile":
-                args = rec.get("args") or {}
-                if args.get("include_licenses") or re.search(r"^\s*licenses\s*:", raw, re.MULTILINE | re.IGNORECASE):
+                if args.get("include_licenses") or re.search(
+                    r"(?m)^\s*licenses(?:_summary)?\s*:", raw, re.IGNORECASE
+                ):
                     updates["licenses_verified"] = "yes"
-                if m := re.search(r"status\s*:\s*['\"]?([^\n'\"]{3,48})", raw, re.IGNORECASE):
+                if m := re.search(r"(?m)^\s*status\s*:\s*['\"]?([^\n'\"]{3,48})", raw, re.IGNORECASE):
                     updates["eol_status"] = m.group(1).strip()
-                if m := re.search(r"\bpanorama_managed\s*:\s*['\"]?(yes|no)\b", raw, re.IGNORECASE):
+                if m := re.search(r"(?m)^\s*panorama_managed\s*:\s*['\"]?(yes|no)\b", raw, re.IGNORECASE):
                     updates["panorama_managed"] = m.group(1).lower()
-                if m := re.search(r"\bmulti_vsys\s*:\s*['\"]?(on|off|yes|no)\b", raw, re.IGNORECASE):
+                if m := re.search(r"(?m)^\s*multi_vsys\s*:\s*['\"]?(on|off|yes|no)\b", raw, re.IGNORECASE):
                     updates["multi_vsys"] = m.group(1).lower()
-                if m := re.search(r"\bpending_uncommitted_changes\s*:\s*['\"]?(yes|no)\b", raw, re.IGNORECASE):
+                if m := re.search(r"(?m)^\s*pending_uncommitted_changes\s*:\s*['\"]?(yes|no)\b", raw, re.IGNORECASE):
                     updates["pending_uncommitted_changes"] = m.group(1).lower()
-            if m := re.search(r"\buptime\s*:\s*['\"]?([^\n'\"]{3,48})", raw, re.IGNORECASE):
+            if m := re.search(r"(?m)^\s*uptime\s*:\s*['\"]?([^\n'\"]{3,48})", raw, re.IGNORECASE):
                 updates["uptime"] = m.group(1).strip()
-            if tool_name.startswith("ha_") or tool_name in (
-                "get_telemetry_snapshot",
-                "get_device_profile",
-                "execute_operational_command",
-            ):
+
+            op_cmd_low = str(args.get("cmd") or args.get("command") or "").lower()
+            is_ha_source = (
+                tool_name.startswith("ha_")
+                or tool_name in ("get_telemetry_snapshot", "get_device_profile")
+                or (tool_name == "execute_operational_command" and "high-availability" in op_cmd_low)
+            )
+            if is_ha_source:
+                ha_key_pat = (
+                    r"(?:ha_role|ha_state|local_state|state)"
+                    if (tool_name.startswith("ha_") or "high-availability" in op_cmd_low)
+                    else r"(?:ha_role|ha_state|local_state)"
+                )
                 if m := re.search(
-                    r"(?:ha_role|ha_state|local_state|state)\s*:\s*['\"]?(active|passive|standalone|suspended|non-functional)\b",
+                    rf"(?m)^\s*{ha_key_pat}\s*:\s*['\"]?(active|passive|standalone|suspended|non-functional)\b",
                     raw,
                     re.IGNORECASE,
                 ):
                     updates["ha_role"] = m.group(1).lower()
-            if m := re.search(r"(?:active_sessions|num-active)\s*:\s*(\d+)", raw, re.IGNORECASE):
+            if m := re.search(r"(?m)^\s*(?:active_sessions|num-active)\s*:\s*(\d+)", raw, re.IGNORECASE):
                 updates["active_sessions"] = int(m.group(1))
-            if m := re.search(r"\bcps\s*:\s*(\d+)", raw, re.IGNORECASE):
+            if m := re.search(r"(?m)^\s*cps\s*:\s*(\d+)", raw, re.IGNORECASE):
                 updates["cps"] = int(m.group(1))
-            if m := re.search(r"\bdata_cpu\s*:\s*([0-9]+(?:\.[0-9]+)?)", raw, re.IGNORECASE):
+            if m := re.search(r"(?m)^\s*data_cpu\s*:\s*([0-9]+(?:\.[0-9]+)?)", raw, re.IGNORECASE):
                 updates["data_cpu"] = float(m.group(1))
 
             for zm in re.findall(
-                r"(?:from_zone|final_to_zone|egress_zone|evaluated_from_zone|evaluated_to_zone|zone)\s*:\s*['\"]?([A-Za-z0-9_.-]{1,31})",
+                r"(?m)^\s*(?:from_zone|final_to_zone|egress_zone|evaluated_from_zone|evaluated_to_zone|zone)\s*:\s*['\"]?([A-Za-z0-9_.-]{1,31})",
                 raw,
                 re.IGNORECASE,
             ):
                 if zm.lower() not in ("any", "unknown") and zm not in zones:
                     zones.append(zm)
 
-        if not updates and not zones:
+        all_devs = set(by_device_updates) | set(by_device_zones)
+        if not any(by_device_updates.get(d) or by_device_zones.get(d) for d in all_devs):
             return
 
         with self._memory_lock:
-            dev_facts = self._session_facts.setdefault(dev_key, {})
-            dev_facts.update(updates)
-            if zones:
-                existing_zones = list(dev_facts.get("zones_seen") or [])
-                for z in zones:
-                    if z not in existing_zones:
-                        existing_zones.append(z)
-                dev_facts["zones_seen"] = existing_zones[:12]
+            if not hasattr(self, "_session_facts") or self._session_facts is None:
+                self._session_facts = {}
+            for dev_key in all_devs:
+                upd = by_device_updates.get(dev_key) or {}
+                zlist = by_device_zones.get(dev_key) or []
+                if not upd and not zlist:
+                    continue
+                dev_facts = self._session_facts.setdefault(dev_key, {})
+                dev_facts.update(upd)
+                if zlist:
+                    existing_zones = list(dev_facts.get("zones_seen") or [])
+                    for z in zlist:
+                        if z not in existing_zones:
+                            existing_zones.append(z)
+                    dev_facts["zones_seen"] = existing_zones[:12]
 
     def _format_peripheral_context(self, device: Optional[str]) -> str:
         """Format cached per-device peripheral state card (~150 tokens) for turn grounding."""
         facts_map = getattr(self, "_session_facts", None)
         if not isinstance(facts_map, dict):
             return ""
-        dev_key = (device or "default").strip() or "default"
+        dev_key = _canonical_device_key(device)
         with self._memory_lock:
             entry = dict(facts_map.get(dev_key) or {})
         if not entry:
             return ""
-        lines = [f'<peripheral_device_state device="{dev_key}">']
+        safe_dev = strip_prompt_injection_markers(scrub(dev_key)).replace('"', "'")
+        lines = [f'<peripheral_device_state device="{safe_dev}">']
         for k, v in entry.items():
             if k == "zones_seen" and isinstance(v, list):
-                lines.append(f"zones_seen: [{', '.join(v)}]")
+                safe_zones = [strip_prompt_injection_markers(scrub(str(z))) for z in v]
+                lines.append(f"zones_seen: [{', '.join(safe_zones)}]")
             else:
-                lines.append(f"{k}: {v}")
+                lines.append(f"{k}: {strip_prompt_injection_markers(scrub(str(v)))}")
         lines.append("</peripheral_device_state>")
         return "\n".join(lines)
 
     def _record_resident_turn(self, query: str, receipts: list, reply: str) -> None:
-        tool_summaries = [f"{r.get('tool', 'unknown')}:{r.get('status', 'ok')}" for r in (receipts or [])[:100]]
         clean_reply = (reply or "").strip()
+        if not clean_reply or clean_reply.startswith((
+            "[ERROR]",
+            "**Status:** Interrupted",
+            "Error: Offline Mode",
+            "[ABORTED]",
+            "[TIMEOUT]",
+        )):
+            return
+        tool_summaries = [f"{r.get('tool', 'unknown')}:{r.get('status', 'ok')}" for r in (receipts or [])[:100]]
         if len(clean_reply) > 4000:
             clean_reply = clean_reply[:3997] + "..."
         with self._memory_lock:
@@ -318,6 +371,7 @@ class CoreBrain:
         temperature: Optional[float] = None,
         target_device: Optional[str] = None,
         ssh_context: Optional[str] = None,
+        sp3_overlay: Optional[str] = None,
     ) -> InvestigationState:
         trace_id = str(uuid.uuid4())[:DEFAULT_TRACE_ID_LEN]
         max_steps = get_max_steps()
@@ -355,6 +409,7 @@ class CoreBrain:
             abort_event=abort_event,
             user_query=user_query,
             ssh_context=(ssh_context or "").strip() or None,
+            sp3_overlay=(sp3_overlay or "").strip() or None,
             target_device=resolved_device,
             max_turns=max_turns,
         )
@@ -362,7 +417,7 @@ class CoreBrain:
         return state
 
     def _build_reality_prompt(self, state: InvestigationState) -> str:
-        dev_key = (state.target_device or "default").strip() or "default"
+        dev_key = _canonical_device_key(state.target_device)
         facts_map = getattr(self, "_session_facts", None)
         licenses_verified = False
         if isinstance(facts_map, dict):
@@ -381,8 +436,16 @@ class CoreBrain:
             )
         return prompt
 
-    def _execute_with_quota_retry(self, call_fn: Callable[[], Any], max_retries: int = 3, operation_name: str = "Model Call") -> Any:
+    def _execute_with_quota_retry(
+        self,
+        call_fn: Callable[[], Any],
+        max_retries: int = 3,
+        operation_name: str = "Model Call",
+        abort_event: Optional[threading.Event] = None,
+    ) -> Any:
         for attempt in range(max_retries + 1):
+            if abort_event is not None and abort_event.is_set():
+                raise InterruptedError("Aborted before model retry")
             try:
                 return call_fn()
             except Exception as exc:
@@ -394,7 +457,11 @@ class CoreBrain:
                 wait = (2**attempt) + random.uniform(0, 1)
                 reason = "rate-limited" if is_quota else "deadline/timeout (504)"
                 logger.warning(f"[RETRY] {get_gemini_model()} {reason} during {operation_name}; retrying in {wait:.1f}s...")
-                time.sleep(wait)
+                if abort_event is not None:
+                    if abort_event.wait(wait):
+                        raise InterruptedError("Aborted during retry backoff") from None
+                else:
+                    time.sleep(wait)
 
     def _execute_initial_turn(self, chat: Any, reality_check: str, state: InvestigationState) -> tuple[Any, Optional[str]]:
         try:
@@ -406,20 +473,27 @@ class CoreBrain:
             if session_mem:
                 parts_out.append(session_mem)
             if state.ssh_context:
-                parts_out.append(f"<ssh_pane_capture>\n{state.ssh_context}\n</ssh_pane_capture>")
+                clean_ssh = strip_prompt_injection_markers(scrub(state.ssh_context))
+                parts_out.append(f"<ssh_pane_capture>\n{clean_ssh}\n</ssh_pane_capture>")
+            if state.sp3_overlay:
+                clean_sp3 = strip_prompt_injection_markers(scrub(state.sp3_overlay))
+                parts_out.append(f"<sp3_cross_plane_verification>\n{clean_sp3}\n</sp3_cross_plane_verification>")
             parts_out.append(f"<operator_message>{state.user_query}</operator_message>")
             user_msg = "\n\n".join(parts_out)
 
             response = self._execute_with_quota_retry(
                 lambda: chat.send_message([user_msg]),
                 operation_name="initial turn",
+                abort_event=state.abort_event,
             )
             return response, None
+        except InterruptedError:
+            return None, "[ABORTED] Cancelled by operator (Ctrl+C)."
         except Exception as exc:
             err_txt = str(exc)
             if "404" in err_txt and ("models/" in err_txt or "not found" in err_txt.lower()):
                 bad_model = getattr(self, "model_name", get_gemini_model())
-                detail = " ".join(err_txt.split())[:220]
+                detail = scrub_registered_secrets(scrub(" ".join(err_txt.split())[:220]))
                 return None, (
                     f"[MODEL NOT FOUND] GEMINI_MODEL='{bad_model}' returned HTTP 404 ({detail}). "
                     "Run 'python3 neo_cli.py --models' to list valid models for your key and update GEMINI_MODEL in .env."
@@ -509,6 +583,7 @@ class CoreBrain:
         return self._execute_with_quota_retry(
             lambda: chat.send_message(message_payload, disable_tools=disable_tools),
             operation_name=f"turn {turn + 1} feedback",
+            abort_event=state.abort_event,
         )
 
     def _finalize_investigation(self, response: Any, state: InvestigationState) -> str:
@@ -528,6 +603,7 @@ class CoreBrain:
         return_details: bool = False,
         target_device: Optional[str] = None,
         ssh_context: Optional[str] = None,
+        sp3_overlay: Optional[str] = None,
     ) -> Any:
         """Execute a diagnostic tool loop for `user_query` and return the synthesized verdict."""
         if (user_query or "").strip().lower() in ("/reset", "reset session"):
@@ -535,7 +611,7 @@ class CoreBrain:
             msg = "Resident session memory cleared."
             return {"verdict": msg, "receipts": [], "reasoning": [], "trace_id": "reset"} if return_details else msg
 
-        if not self.api_key and not self.model:
+        if not self.model:
             err = "Error: Offline Mode (No API Key or Model configured)."
             return {"verdict": err, "receipts": [], "reasoning": [], "trace_id": "offline"} if return_details else err
 
@@ -547,6 +623,7 @@ class CoreBrain:
             temperature=temperature,
             target_device=target_device,
             ssh_context=ssh_context,
+            sp3_overlay=sp3_overlay,
         )
 
         def _wrap_return(verdict_val: str) -> Any:
@@ -565,6 +642,7 @@ class CoreBrain:
             thinking_level=state.thinking_level.upper(),
             timeout_ms=timeout_ms,
             temperature=getattr(state.base_config, "temperature", None),
+            max_output_tokens=getattr(state.base_config, "max_output_tokens", 16384),
         )
 
         response, err = self._execute_initial_turn(chat, reality_check, state)
@@ -602,31 +680,36 @@ class CoreBrain:
                     partial = self._execute_with_quota_retry(
                         lambda rp=reflection_payload: chat.send_message(rp, disable_tools=True),
                         operation_name="circuit break reflection",
+                        abort_event=state.abort_event,
                     )
-                    partial_text = (getattr(partial, "text", None) or "").strip()
+                    partial_text = self.synthesizer.synthesize_final(partial, state.trace_id, receipts=state.receipts).strip()
                     has_verified = any(
                         str(r.get("status") or "").lower() in ("success", "partial")
                         for r in state.receipts
                     )
-                    if partial_text and has_verified:
+                    if partial_text and not partial_text.startswith("**Status:** Interrupted") and has_verified:
                         self._update_session_facts(state.target_device, state.receipts)
                         self._record_resident_turn(
                             state.user_query,
                             state.receipts,
                             f"[PARTIAL — HALTED]\n{partial_text}",
                         )
-                    return _wrap_return(f"[HALTED] Investigation halted by Safety Governor\n\n{partial.text}")
-                except Exception:
-                    return _wrap_return(f"[HALTED] {cbe}")
+                    return _wrap_return(f"[HALTED] Investigation halted by Safety Governor\n\n{partial_text}")
+                except Exception as reflect_err:
+                    logger.warning(f"[{state.trace_id}] Circuit-breaker reflection failed: {reflect_err}")
+                    return _wrap_return(f"[HALTED] {scrub_registered_secrets(scrub(str(cbe)))}")
             except Exception as exc:
-                logger.error(f"[{state.trace_id}] Investigation step error at turn {turn + 1}: {exc}")
-                return _wrap_return(f"[ERROR] Model call failed after {len(state.receipts)} tool step(s): {exc}")
+                if isinstance(exc, InterruptedError) or state.is_aborted():
+                    return _wrap_return("[ABORTED] Cancelled by operator (Ctrl+C).")
+                safe_exc = scrub_registered_secrets(scrub(str(exc)))
+                logger.error(f"[{state.trace_id}] Investigation step error at turn {turn + 1}: {safe_exc}")
+                return _wrap_return(f"[ERROR] Model call failed after {len(state.receipts)} tool step(s): {safe_exc}")
 
             return _wrap_return(self._finalize_investigation(response, state))
 
         if response is not None:
             try:
-                if getattr(response, "text", None):
+                if getattr(response, "parts", None) or getattr(response, "text", None):
                     return _wrap_return(self._finalize_investigation(response, state))
             except Exception as txt_err:
                 logger.debug(f"[{state.trace_id}] Fallback response text check skipped: {txt_err}")

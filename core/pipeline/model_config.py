@@ -7,7 +7,7 @@ import re
 from types import SimpleNamespace
 from typing import Optional
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-pro-preview").strip()
+DEFAULT_GEMINI_MODEL = "gemini-3.1-pro-preview"
 _VALID_MODEL_ID_RE = re.compile(r"^(?:models/)?[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?$")
 
 VALID_THINKING_LEVELS = frozenset({"low", "medium", "high", "xhigh"})
@@ -62,7 +62,7 @@ def validate_model_id(model_id: str) -> tuple[bool, str]:
 
 def get_gemini_model() -> str:
     """Resolve active `GEMINI_MODEL` after `.env` loading."""
-    return (os.getenv("GEMINI_MODEL") or GEMINI_MODEL or "gemini-3.1-pro-preview").strip()
+    return (os.getenv("GEMINI_MODEL") or "").strip() or DEFAULT_GEMINI_MODEL
 
 
 def classify_mode(query: str, target_mode: str = "default") -> str:

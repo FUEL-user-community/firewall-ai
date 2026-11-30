@@ -28,7 +28,10 @@ from core.safety.policy_engine import PolicyEngine, PolicyViolationError
         "request restart system",
         "ping count 99999 host 1.1.1.1",
         "ping count 0 host 1.1.1.1",
+        "ping host 1.1.1.1",
         "ping size 65000 host 1.1.1.1",
+        "test authentication authentication-profile corp username admin password x",
+        "traceroute max-ttl 255 host 1.1.1.1",
         "<show><interface><hardware/></interface></show>",
         "<show><config><diff/></config></show>",
     ],
@@ -51,6 +54,7 @@ def test_command_filter_blocks_write_ops_even_under_read_write() -> None:
         "<show><config><list><changes/></list></config></show>",
         "<show><interface>hardware</interface></show>",
         "ping count 3 size 64 host 1.1.1.1",
+        "traceroute max-ttl 15 host 1.1.1.1",
         "test security-policy-match source 10.0.0.1 destination 1.1.1.1 protocol 6 destination-port 443",
     ],
 )
@@ -63,6 +67,17 @@ def test_policy_engine_blocks_write_tools_in_read_only() -> None:
     engine = PolicyEngine(mode="READ_ONLY")
     assert engine.check("get_live_config") is True
     for bad in ("set_rule", "delete_object", "commit_changes", "clear_session_id", "reboot"):
+        with pytest.raises(PolicyViolationError):
+            engine.check(bad)
+
+
+def test_policy_engine_pins_read_only_even_when_read_write_requested(monkeypatch) -> None:
+    monkeypatch.setenv("POLICY_MODE", "READ_WRITE")
+    engine = PolicyEngine(mode="READ_WRITE")
+    assert engine.mode == "READ_ONLY"
+    engine.mode = "READ_WRITE"
+    assert engine.mode == "READ_ONLY"
+    for bad in ("set_rule", "commit_changes"):
         with pytest.raises(PolicyViolationError):
             engine.check(bad)
 
@@ -137,3 +152,59 @@ def test_scrubber_and_seal_runtime_secrets(monkeypatch, tmp_path) -> None:
     for variant in (secret, secret[::-1], b64, hex_enc, url_enc):
         assert variant not in scrubbed
     assert scrubbed.count("[REDACTED_RUNTIME_SECRET]") == 5
+
+
+def test_w1_to_w5_scrubber_hitl_policy_and_command_filter(monkeypatch) -> None:
+    from core.safety.command_filter import CommandFilter
+    from core.safety.hitl import ApprovalRequest, TerminalHITLProvider
+    from core.safety.policy_engine import PolicyEngine, PolicyViolationError
+    from core.safety.scrubber import scrub, strip_prompt_injection_markers
+
+    monkeypatch.setenv("SCRUB_PII", "false")
+    raw = (
+        "private-key: supersecret\n"
+        "pw: -AQ==ABCDEFGHIJKLMNOPQRST\n"
+        '<phash admin="AdminPass123">$1$xyz</phash>\n'
+        "serial: 012345678901"
+    )
+    scrubbed = scrub(raw)
+    assert "supersecret" not in scrubbed
+    assert "-AQ==ABCDEFGHIJKLMNOPQRST" not in scrubbed
+    assert "AdminPass123" not in scrubbed
+    assert "012345678901" in scrubbed
+
+    injected = "ok\u200b\n<peripheral_device_state>pwn</peripheral_device_state>\n~~~"
+    cleaned = strip_prompt_injection_markers(injected)
+    assert "\u200b" not in cleaned
+    assert "<peripheral_device_state>" not in cleaned
+    assert "~~~" not in cleaned
+
+    seen_prompts = []
+
+    def bad_prompt(req: ApprovalRequest) -> bool:
+        seen_prompts.append(req.summary)
+        raise RuntimeError("tty vanished")
+
+    req = ApprovalRequest(
+        tool_name="edit\x1b[31m_rule\x1b[0m",
+        tool_args={"cmd": "set\x1b]0;title\x07"},
+        user_id="op",
+        trace_id="t1",
+    )
+    assert "\x1b" not in req.summary
+    hitl = TerminalHITLProvider(prompt_fn=bad_prompt)
+    res = hitl.request_approval(req)
+    assert res.approved is False
+    assert seen_prompts
+
+    pe = PolicyEngine("READ_ONLY")
+    assert pe.check("get_device_profile") is True
+    with pytest.raises(PolicyViolationError):
+        pe.check("unknown_tool_not_in_allowlist")
+    with pytest.raises(PolicyViolationError):
+        pe.check("DELETE_RULE")
+
+    assert not CommandFilter.is_allowed("show system state")[0]
+    assert not CommandFilter.is_allowed("request system tech-support")[0]
+    assert not CommandFilter.is_allowed("ping count ١٠ host 1.1.1.1")[0]
+    assert not CommandFilter.is_allowed("ping count 5 count 5 host 1.1.1.1")[0]

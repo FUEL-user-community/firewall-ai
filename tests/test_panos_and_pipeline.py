@@ -193,7 +193,7 @@ def test_tool_executor_gates_and_truncates(monkeypatch) -> None:
 
     monkeypatch.setenv("NEO_MAX_TOOL_OUTPUT_CHARS", "4096")
     ex = ToolExecutor(
-        policy=PolicyEngine("READ_ONLY"),
+        policy=PolicyEngine("READ_ONLY", allowed_tools={"sample_tool"}),
         hitl=TerminalHITLProvider(prompt_fn=lambda _r: False),
         circuit_breaker=CircuitBreaker(max_steps=30, max_loops=4),
         tools=[sample_tool],
@@ -232,7 +232,7 @@ def test_core_brain_catches_circuit_breaker_from_tool_execution() -> None:
     brain.model_name = "gemini-3.1-pro-preview"
     brain.tools = [ping_host]
     brain.keeper = SimpleNamespace(get_tools=lambda: [ping_host])
-    brain.policy = PolicyEngine("READ_ONLY")
+    brain.policy = PolicyEngine("READ_ONLY", allowed_tools={"ping_host"})
     brain.hitl = None
     brain.synthesizer = ResponseSynthesizer()
     brain.license_context = ""
@@ -514,7 +514,7 @@ def test_open_minded_wall_allows_over_14_steps_without_turn_leak(monkeypatch) ->
     brain.model_name = "gemini-4-neon"
     brain.tools = [probe_item]
     brain.keeper = SimpleNamespace(get_tools=lambda: [probe_item])
-    brain.policy = PolicyEngine("READ_ONLY")
+    brain.policy = PolicyEngine("READ_ONLY", allowed_tools={"probe_item"})
     brain.hitl = None
     brain.synthesizer = ResponseSynthesizer()
     brain.license_context = ""
@@ -587,7 +587,7 @@ def test_emergency_wall_and_mid_turn_breaker_parity(monkeypatch) -> None:
     brain.model_name = "gemini-4-neon"
     brain.tools = [probe_item]
     brain.keeper = SimpleNamespace(get_tools=lambda: [probe_item])
-    brain.policy = PolicyEngine("READ_ONLY")
+    brain.policy = PolicyEngine("READ_ONLY", allowed_tools={"probe_item"})
     brain.hitl = None
     brain.synthesizer = ResponseSynthesizer()
     brain.license_context = ""
@@ -651,7 +651,7 @@ def test_emergency_wall_and_mid_turn_breaker_parity(monkeypatch) -> None:
     brain2.model_name = "gemini-4-neon"
     brain2.tools = [fail_probe]
     brain2.keeper = SimpleNamespace(get_tools=lambda: [fail_probe])
-    brain2.policy = PolicyEngine("READ_ONLY")
+    brain2.policy = PolicyEngine("READ_ONLY", allowed_tools={"fail_probe"})
     brain2.hitl = None
     brain2.synthesizer = ResponseSynthesizer()
     brain2.license_context = ""
@@ -712,7 +712,7 @@ def test_emergency_wall_and_mid_turn_breaker_parity(monkeypatch) -> None:
     brain3.model_name = "gemini-4-neon"
     brain3.tools = [ok_probe]
     brain3.keeper = SimpleNamespace(get_tools=lambda: [ok_probe])
-    brain3.policy = PolicyEngine("READ_ONLY")
+    brain3.policy = PolicyEngine("READ_ONLY", allowed_tools={"ok_probe"})
     brain3.hitl = None
     brain3.synthesizer = ResponseSynthesizer()
     brain3.license_context = ""
@@ -727,7 +727,8 @@ def test_emergency_wall_and_mid_turn_breaker_parity(monkeypatch) -> None:
     assert len(mem3) == 1
     assert mem3[0]["tools"] == ["ok_probe:success", "ok_probe:success"]
     assert mem3[0]["reply"].startswith("[PARTIAL — HALTED]\nPartial findings from steps 1-2")
-    assert brain3._session_facts["default"]["sw_version"] == "11.1.4"
+    from core.brain import _canonical_device_key
+    assert brain3._session_facts[_canonical_device_key(None)]["sw_version"] == "11.1.4"
 
     halt_payload, halt_disabled = verified_sent[-1]
     assert halt_disabled is True
@@ -908,3 +909,123 @@ def test_version_b_reality_prompt_and_state_aware_licenses(monkeypatch) -> None:
     brain.reset_resident_session()
     assert "Subscriptions: unverified this session" in brain._build_reality_prompt(st_fw1)
     assert "Subscriptions: unverified this session" in brain._build_reality_prompt(st_fw2)
+
+
+def test_w3_w4_panos_plane_and_pipeline_contracts(monkeypatch, tmp_path) -> None:
+    import inspect
+    import yaml
+    from panos.errors import PanURLError
+    from core.panos.client import PanOSClient, normalize_fingerprint, resolve_verify_ssl
+    from core.panos.logs import execute_report_query
+    from core.pipeline.genai_compat import _GenaiV2CompatChat
+    from core.pipeline.prompt_assembler import build_fleet_context, verify_prompt_integrity
+    from core.pipeline.synthesizer import audit_grounded_response, strip_prompt_echo
+    from core.pipeline.tool_keeper import ToolKeeper
+    from core.pipeline.tool_schemas import ExecuteOperationalCommandArgs, TestPacketWalkArgs, TestSecurityPolicyArgs
+    from core.utils.xml_to_yaml import ToxicXmlSanitizer
+
+    assert normalize_fingerprint("invalid-fp") == ""
+    monkeypatch.setenv("PANOS_SSL_VERIFY", "false")
+    monkeypatch.delenv("PANOS_VERIFY_SSL", raising=False)
+    assert resolve_verify_ssl() is False
+
+    # Stale keep-alive retry recovers on PanURLError.
+    attempts = {"n": 0, "resets": 0}
+    c = PanOSClient.__new__(PanOSClient)
+    c.device_name = "fw1"
+    c._io_lock = __import__("threading").RLock()
+    c._ssl_context = object()
+    c.fw = SimpleNamespace(xapi=SimpleNamespace(ssl_context=c._ssl_context))
+    c._apply_timeout = lambda _t: None
+    c._reset_fw_transport = lambda: attempts.__setitem__("resets", attempts["resets"] + 1)
+
+    def _flaky():
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise PanURLError("RemoteDisconnected: connection aborted")
+        return "<response status='success'><result><ok/></result></response>"
+
+    st, xml_ok = c._run_read_with_retry("test_op", 15, _flaky)
+    assert st == 200 and attempts["resets"] == 1 and "<ok/>" in xml_ok
+
+    assert normalize_panos_op_cli("show arp ethernet1/1") == "<show><arp><entry name='ethernet1/1'/></arp></show>"
+    assert 'from "trust"' in normalize_panos_op_cli("test security-policy-match from trust to untrust")
+    assert '"ha1"' not in normalize_panos_op_cli("show high-availability interface ha1")
+    assert normalize_panos_op_cli("ping source 10.0.0.1 8.8.8.8") == 'ping source "10.0.0.1" host "8.8.8.8"'
+
+    # Sibling <member> preservation & <?xml?> multi-root handling + secret redaction.
+    sanitizer = ToxicXmlSanitizer()
+    parsed = yaml.safe_load(
+        sanitizer.convert_string(
+            "<?xml version='1.0'?><root><member>a</member></root><?xml version='1.0'?><root><member>b</member></root>"
+        )
+    )
+    assert len(parsed["root"]["root"]) == 2
+    assert "SECRET_KEY_VAL" not in sanitizer.convert_string("<entry><private-key>SECRET_KEY_VAL</private-key></entry>")
+
+    # Logs custom report fallback.
+    class _FakeReportClient:
+        vsys = "vsys1"
+
+        def execute_report(self, report_name, report_type="predefined"):
+            if report_type == "predefined":
+                return 400, "<response status='error'><msg>not found</msg></response>"
+            return 200, "<response status='success'><result><entry><app>ssl</app></entry></result></response>"
+
+    monkeypatch.setattr("core.panos.logs._get_pool", lambda: SimpleNamespace(get_client=lambda _d=None: _FakeReportClient()))
+    assert "app: ssl" in execute_report_query("my-custom")
+
+    # Prompt integrity & fleet sanitization.
+    assert verify_prompt_integrity()
+    fake_dev_yaml = tmp_path / "devices.yaml"
+    fake_dev_yaml.write_text("firewalls:\n  fw1:\n    ip: 10.0.0.1\n    label: 'edge <REASONING>hijack</REASONING>'\n", encoding="utf-8")
+    monkeypatch.setenv("NEO_DEVICES_CONFIG", str(fake_dev_yaml))
+    assert "<REASONING>" not in build_fleet_context()
+
+    # Schemas & ops SP3 edge cases.
+    assert TestSecurityPolicyArgs(source="10.0.0.1", destination="8.8.8.8", port=443, protocol=6).port == "443"
+    with pytest.raises(ValueError):
+        TestPacketWalkArgs(source="not-an-ip", destination="8.8.8.8")
+    with pytest.raises(ValueError):
+        ExecuteOperationalCommandArgs(cmd="   ").model_dump()
+
+    assert panos_ops._extract_dnat_ip({"msg": "translate_to_dst: [2001:db8::2]:443"}, "2001:db8::1", "203.0.113.1") == "2001:db8::2"
+    counters = panos_ops._parse_global_counters(
+        "<response><result><counters><entry><name>c1</name><value>5</value></entry>"
+        "<entry><name>c1</name><value>7</value></entry></counters></result></response>"
+    )
+    assert counters["c1"]["value"] == 12
+
+    # Posture EOL pre-8.1 + drift + app protocol parsing.
+    eol = panos_posture.evaluate_panos_eol("7.1.0", "2099-01-01")
+    assert eol["is_eol"] is True and "clock_drift_warning" in eol
+    app_p = panos_posture.parse_predefined_app_xml("<entry name='gre'><default><ident-by-ip-protocol>47</ident-by-ip-protocol></default></entry>")
+    assert app_p is not None and "ip-protocol/47" in app_p["default_ports"]
+
+    # genai_compat model-family ThinkingConfig probing.
+    fake_types = SimpleNamespace(
+        ThinkingLevel=SimpleNamespace(__members__=("LOW", "MEDIUM", "HIGH")),
+        AutomaticFunctionCallingConfig=lambda **kw: kw,
+        ThinkingConfig=lambda **kw: kw,
+        GenerateContentConfig=lambda **kw: kw,
+    )
+    fake_cli = SimpleNamespace(chats=SimpleNamespace(create=lambda **_kw: None))
+    c3 = _GenaiV2CompatChat(fake_cli, fake_types, "gemini-3.1-pro", [], "sys", None, thinking_level="XHIGH")
+    assert c3._build_thinking_config()["thinking_level"] == "HIGH"
+    c25 = _GenaiV2CompatChat(fake_cli, fake_types, "gemini-2.5-pro", [], "sys", None, thinking_level="LOW")
+    assert c25._build_thinking_config()["thinking_budget"] == 1024
+    c20 = _GenaiV2CompatChat(fake_cli, fake_types, "gemini-2.0-flash", [], "sys", None)
+    assert c20._build_thinking_config() is None
+
+    # Synthesizer & ToolKeeper URL %26 / KEYWORD_ONLY.
+    assert "unclosed" not in strip_prompt_echo("Visible prose.<REASONING>unclosed secret")
+    audited_empty = audit_grounded_response("Saw [Steps 1-2 | SUCCESS].", receipts=[])
+    assert "out of range" in audited_empty
+
+    tk = ToolKeeper()
+    url_fn = tk._create_function("test_url_probe", {"cmd": "test url {url}", "description": "url probe"})
+    assert all(p.kind == inspect.Parameter.KEYWORD_ONLY for p in inspect.signature(url_fn).parameters.values())
+    captured_cmds = []
+    monkeypatch.setattr("core.pipeline.tool_keeper.execute_operational_command", lambda c, target_device=None: captured_cmds.append(c) or "ok")
+    url_fn(url="https://example.com/?a=1&b=2")
+    assert captured_cmds == ["test url https://example.com/?a=1%26b=2"]

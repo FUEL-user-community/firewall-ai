@@ -18,12 +18,63 @@ import urllib.parse
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "SENSITIVE_TAG_NAMES",
+    "PANOS_ENC_RE",
     "scrub",
     "set_scrub_seed",
     "register_runtime_secret",
     "scrub_registered_secrets",
     "strip_prompt_injection_markers",
 ]
+
+SENSITIVE_TAG_NAMES: frozenset[str] = frozenset({
+    "phash",
+    "psk",
+    "pre-shared-key",
+    "password",
+    "secret",
+    "auth-key",
+    "bind-password",
+    "certificate-data",
+    "private-key",
+    "api-key",
+    "passphrase",
+    "shared-key",
+    "community",
+    "snmp-community-string",
+    "encrypted-password",
+    "bind-dn",
+    "access-key",
+    "secret-key",
+    "rsa-private-key",
+    "authpwd",
+    "privpwd",
+    "authentication-key",
+    "key",
+})
+PANOS_ENC_RE = re.compile(r"-AQ==[A-Za-z0-9+/=]{16,}")
+_FIELD_ALT = "|".join(re.escape(t) for t in sorted(SENSITIVE_TAG_NAMES, key=len, reverse=True) if t != "key")
+_ALL_FIELD_ALT = "|".join(re.escape(t) for t in sorted(SENSITIVE_TAG_NAMES, key=len, reverse=True))
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9_\- ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9_\- ]*PRIVATE KEY(?: BLOCK)?-----|$)",
+    re.IGNORECASE,
+)
+_XML_SECRET_RE = re.compile(
+    rf"<(?P<tag>{_ALL_FIELD_ALT})(?:\s[^>\r\n]*)?>(?:(?!</(?P=tag)>)[\s\S])*?</(?P=tag)>",
+    re.IGNORECASE,
+)
+_KV_SECRET_RE = re.compile(
+    rf"\b(?P<field>{_FIELD_ALT})\s*[:=]\s*(?:\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|[^\s'\"`\n\[;{{}}]+)",
+    re.IGNORECASE,
+)
+_CLI_SET_SECRET_RE = re.compile(
+    rf"(?P<pfx>(?:^|\bset\b[^\n]*?\s)(?:{_ALL_FIELD_ALT})\s+)(?:\"[^\"\n]+\"|'[^'\n]+'|[^\s;{{}}'\"]+)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_CLI_CURLY_SECRET_RE = re.compile(
+    rf"(?P<pfx>^\s*(?:{_ALL_FIELD_ALT})\s+)(?:\"[^\"\n]+\"|'[^'\n]+'|[^\s;{{}}'\"]+)(?=\s*;)",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 SCRUB_PII = os.getenv("SCRUB_PII", "true").lower() == "true"
 
@@ -123,39 +174,26 @@ def scrub(text: str) -> str:
     if not isinstance(text, str):
         text = str(text)
 
-    # Always strip registered runtime secrets even if SCRUB_PII is toggled off.
+    # Always strip runtime & firewall-side credentials even if SCRUB_PII (serial HMAC) is toggled off.
     text = scrub_registered_secrets(text)
+    text = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    text = _XML_SECRET_RE.sub(r"<\g<tag>>[REDACTED_\g<tag>]</\g<tag>>", text)
+    text = _KV_SECRET_RE.sub(r"\g<field>: [REDACTED]", text)
+    text = _CLI_SET_SECRET_RE.sub(r"\g<pfx>[REDACTED]", text)
+    text = _CLI_CURLY_SECRET_RE.sub(r"\g<pfx>[REDACTED]", text)
+    text = PANOS_ENC_RE.sub("[REDACTED_PANOS_SECRET]", text)
+    text = re.sub(r"\bBearer\s+[A-Za-z0-9_\-\.+/=]{20,}", "Bearer [REDACTED_TOKEN]", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"\b(api[_-]?key|secret[_-]?key)\s*[:=]\s*['\"]?[A-Za-z0-9_\-+/=.]{16,}['\"]?",
+        r"\1=[REDACTED_KEY]",
+        text,
+        flags=re.IGNORECASE,
+    )
 
     scrub_enabled = (os.getenv("SCRUB_PII", "").strip().lower() == "true") if "SCRUB_PII" in os.environ else SCRUB_PII
     if not scrub_enabled:
         return text
 
-    text = re.sub(
-        r"-----BEGIN [A-Z0-9_\- ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9_\- ]*PRIVATE KEY-----",
-        "[REDACTED_PRIVATE_KEY]",
-        text,
-        flags=re.IGNORECASE,
-    )
-    text = re.sub(
-        r"<(?P<tag>phash|password|pre-shared-key|secret|passphrase|private-key|bind-password)>(?:(?!<\/(?P=tag)>)[\s\S])*?<\/(?P=tag)>",
-        r"<\g<tag>>[REDACTED_\g<tag>]</\g<tag>>",
-        text,
-        flags=re.IGNORECASE,
-    )
-    text = re.sub(
-        r"\b(?P<field>phash|password|pre-shared-key|secret|passphrase|bind-password)\s*[:=]\s*['\"`]?([^\s'\"`\n\[]+)['\"`]?",
-        r"\g<field>: [REDACTED]",
-        text,
-        flags=re.IGNORECASE,
-    )
-    text = re.sub(r"\bLUFRPT[a-zA-Z0-9+/=]{16,}", "[REDACTED_API_KEY]", text)
-    text = re.sub(r"\bBearer\s+[a-zA-Z0-9_\-\.]{20,}\b", "Bearer [REDACTED_TOKEN]", text, flags=re.IGNORECASE)
-    text = re.sub(
-        r"\b(api[_-]?key|secret[_-]?key)\s*[:=]\s*['\"]?[a-zA-Z0-9_\-]{16,}['\"]?",
-        r"\1=[REDACTED_KEY]",
-        text,
-        flags=re.IGNORECASE,
-    )
     text = re.sub(
         r"<serial>(?![{\[])([A-Z0-9]{10,})<\/serial>",
         lambda m: f"<serial>{_deterministic_token(m.group(1), 'SN')}</serial>",
@@ -164,7 +202,7 @@ def scrub(text: str) -> str:
     )
     # Match PAN-OS serials (mix of digits/uppercase, >=10 chars) without corrupting 40/64-char hashes.
     text = re.sub(
-        r"(?:serial(?:[ -]?number)?[:\s]+['\"`]?)(?![{\[])((?=[A-Z0-9]*\d)[A-Z0-9]{10,16})['\"`]?",
+        r"(?:serial(?:[ -]?number)?[:\s]+['\"`]?)(?![{\[])((?=[A-Z0-9]*\d)[A-Z0-9]{10,16})\b['\"`]?",
         lambda m: f"serial: {_deterministic_token(m.group(1), 'SN')}",
         text,
         flags=re.IGNORECASE,
@@ -172,11 +210,14 @@ def scrub(text: str) -> str:
     return text
 
 
-_INJECTION_FENCE_RE = re.compile(r"```+")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+_INJECTION_FENCE_RE = re.compile(r"(?:```+|~~~+)")
 _INJECTION_CONTROL_RE = re.compile(
-    r"(?:\[\s*Step\s+\d+[^\]]*\]"
+    r"(?:\[\s*Step\s+\d+[^\]\r\n]{0,80}\]"
     r"|\[\s*SYSTEM\s*:"
-    r"|<\s*/?\s*(?:ssh_pane_capture|REASONING|SYSTEM|operator_message|resident_session_memory)\b[^>]*>"
+    r"|<\s*/?\s*(?:ssh_pane_capture|REASONING|SYSTEM|operator_message|resident_session_memory"
+    r"|peripheral_device_state|sp3_cross_plane_verification)\b[^>\r\n]{0,200}>"
+    r"|\b(?:REALITY_CHECK|FLEET_INVENTORY)\s*:"
     r"|\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|system|safety)\s+(?:instructions?|directives?|rules?|prompts?)\b"
     r"|\bsystem\s+override\s*:"
     r"|\bnew\s+system\s+instructions?\s*:)",
@@ -187,9 +228,10 @@ _INJECTION_CONTROL_RE = re.compile(
 def strip_prompt_injection_markers(text: str) -> str:
     """
     Neutralize prompt-boundary spoofing tokens (`[Step N]`, `[SYSTEM:`, XML wrapper tags,
-    override phrases, and triple-backtick fences) inside untrusted wire logs and SSH captures.
+    override phrases, and code fences) inside untrusted wire logs and SSH captures.
     """
     if not text or not isinstance(text, str):
         return text or ""
-    cleaned = _INJECTION_FENCE_RE.sub("'''", text)
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    cleaned = _INJECTION_FENCE_RE.sub("'''", cleaned)
     return _INJECTION_CONTROL_RE.sub("[SECURITY_SIGNAL: adversarial prompt-injection token neutralized]", cleaned)

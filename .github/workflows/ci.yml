@@ -60,7 +60,9 @@ jobs:
                   mod = mod[:-9]
               importlib.import_module(mod)
 
-          tools = ToolKeeper().get_tools()
-          assert len(tools) == 74, f"Expected 74 tools, got {len(tools)}"
+          tk = ToolKeeper()
+          tools = tk.get_tools()
+          expected = 14 + len(tk.commands)
+          assert len(tools) == expected == 67, f"Expected 67 tools (14+{len(tk.commands)}), got {len(tools)}"
           print(f"VERIFIED_OK ({len(py_files)} py files, {len(tools)} tools)")
           EOF

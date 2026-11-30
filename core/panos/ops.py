@@ -22,13 +22,37 @@ from core.utils.xml_to_yaml import ToxicXmlSanitizer
 logger = logging.getLogger(__name__)
 
 _FQDN_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.\-]+$")
-_PROTO_MAP = {"tcp": "6", "udp": "17", "icmp": "1"}
+_PROTO_MAP = {
+    "tcp": "6",
+    "udp": "17",
+    "icmp": "1",
+    "gre": "47",
+    "esp": "50",
+    "icmpv6": "58",
+    "ipv6-icmp": "58",
+}
+_PORTLESS_PROTOCOLS = frozenset({"1", "47", "50", "58"})
 _COUNTER_ASPECT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 _NARROW_SESSION_FILTER_RE = re.compile(
-    r"\bfilter\s+(?:source|destination|application|source-user|rule|nat-rule|"
-    r"destination-port|source-port|from|to|ingress-interface|egress-interface|protocol)\s+\S+",
+    r"\bfilter\s+(?P<k>source|destination|source-user|rule|nat-rule)\s+(?P<v>\"[^\"]+\"|'[^']+'|\S+)",
     re.IGNORECASE,
 )
+
+
+def _has_narrow_session_filter(cmd_lower: str) -> bool:
+    for m in _NARROW_SESSION_FILTER_RE.finditer(cmd_lower):
+        val = m.group("v").strip("'\"")
+        if not val or val in ("any", "all", "0.0.0.0", "0.0.0.0/0", "::/0"):
+            continue
+        if m.group("k") in ("source", "destination") and "/" in val:
+            try:
+                net = ipaddress.ip_network(val, strict=False)
+                if (net.version == 4 and net.prefixlen < 16) or (net.version == 6 and net.prefixlen < 48):
+                    continue
+            except ValueError:
+                continue
+        return True
+    return False
 
 __all__ = [
     "_route_operational_cli",
@@ -116,6 +140,9 @@ def _normalize_flow_params(
             "Must be a valid protocol number (1-255) or name ('tcp', 'udp', 'icmp')."
         )
 
+    if protocol_clean in _PORTLESS_PROTOCOLS:
+        return (source_clean, destination_clean, None, protocol_clean), None
+
     if not re.match(r"^\d+$", port_clean) or not (1 <= int(port_clean) <= 65535):
         return None, f"ERROR: [{fn_name}] Invalid port number '{port_clean}'. Must be 1-65535."
 
@@ -165,7 +192,13 @@ def _discover_virtual_router(client, failed_vr: Optional[str] = None) -> Optiona
         _, res_xml = client.execute_get(xpath="/config/devices/entry/network/virtual-router")
         if res_xml and not _extract_panos_xml_error(res_xml):
             root = fromstring(res_xml)
-            for entry in root.findall(".//entry"):
+            vr_entries = (
+                root.findall("./entry")
+                or root.findall("./result/entry")
+                or root.findall("./result/virtual-router/entry")
+                or root.findall(".//virtual-router/entry")
+            )
+            for entry in vr_entries:
                 name = entry.get("name")
                 if name and name.strip() and (not failed_vr or name.strip() != failed_vr):
                     client._cached_vr = name.strip()
@@ -176,10 +209,11 @@ def _discover_virtual_router(client, failed_vr: Optional[str] = None) -> Optiona
         logger.debug(f"[PolicyMath] VR auto-discovery via config failed: {exc}")
 
     try:
-        status, res_xml = client.execute_op("show routing route summary")
+        status, res_xml = client.execute_op("show routing summary")
         if status == 200 and res_xml and not _extract_panos_xml_error(res_xml):
             root = fromstring(res_xml)
-            for entry in root.findall(".//entry"):
+            vr_entries = root.findall("./entry") or root.findall("./result/entry") or root.findall(".//entry")
+            for entry in vr_entries:
                 name = entry.get("name") or entry.findtext("name")
                 if name and name.strip() and (not failed_vr or name.strip() != failed_vr):
                     client._cached_vr = name.strip()
@@ -216,12 +250,15 @@ def _run_security_policy_dict(
     SubElement(spm, "source").text = source_clean
     SubElement(spm, "destination").text = destination_clean
     SubElement(spm, "protocol").text = protocol_clean
-    SubElement(spm, "destination-port").text = port_clean
+    if port_clean is not None:
+        SubElement(spm, "destination-port").text = port_clean
     if application and str(application).strip():
         SubElement(spm, "application").text = str(application).strip()
     xml_cmd = tostring(root, encoding="unicode")
 
-    logger.info(f"[PolicyMath] Security match: {source_clean} -> {destination_clean}:{port_clean}/proto={protocol_clean}")
+    logger.info(
+        f"[PolicyMath] Security match: {source_clean} -> {destination_clean}:{port_clean or 'any'}/proto={protocol_clean}"
+    )
     return _run_xml_test_dict("test_security_policy", "POLICY", xml_cmd, target_device)
 
 
@@ -328,7 +365,8 @@ def _run_pbf_policy_dict(
     SubElement(pbf, "source").text = source_clean
     SubElement(pbf, "destination").text = destination_clean
     SubElement(pbf, "protocol").text = protocol_clean
-    SubElement(pbf, "destination-port").text = port_clean
+    if port_clean is not None:
+        SubElement(pbf, "destination-port").text = port_clean
     if application and str(application).strip():
         SubElement(pbf, "application").text = str(application).strip()
 
@@ -370,6 +408,7 @@ def _run_nat_policy_dict(
     port: str,
     protocol: str = "6",
     from_zone: Optional[str] = None,
+    to_zone: Optional[str] = None,
     to_interface: Optional[str] = None,
     target_device: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -382,9 +421,12 @@ def _run_nat_policy_dict(
     npm = SubElement(root, "nat-policy-match")
     if from_zone and str(from_zone).strip():
         SubElement(npm, "from").text = str(from_zone).strip()
+    if to_zone and str(to_zone).strip():
+        SubElement(npm, "to").text = str(to_zone).strip()
     SubElement(npm, "source").text = source_clean
     SubElement(npm, "destination").text = destination_clean
-    SubElement(npm, "destination-port").text = port_clean
+    if port_clean is not None:
+        SubElement(npm, "destination-port").text = port_clean
     SubElement(npm, "protocol").text = protocol_clean
     if to_interface and str(to_interface).strip():
         SubElement(npm, "to-interface").text = str(to_interface).strip()
@@ -399,6 +441,7 @@ def test_nat_policy(
     port: str,
     protocol: str = "6",
     from_zone: Optional[str] = None,
+    to_zone: Optional[str] = None,
     to_interface: Optional[str] = None,
     target_device: Optional[str] = None,
 ) -> str:
@@ -409,6 +452,7 @@ def test_nat_policy(
         port=port,
         protocol=protocol,
         from_zone=from_zone,
+        to_zone=to_zone,
         to_interface=to_interface,
         target_device=target_device,
     )
@@ -431,30 +475,68 @@ def _find_yaml_val(obj: Any, key: str) -> Any:
     return None
 
 
+def _extract_ip_addr(raw: Any) -> Optional[str]:
+    """Extract and validate IPv4/IPv6 from bare IP, CIDR, `v4:port`, or `[v6]:port`."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.startswith("["):
+        end = s.find("]")
+        if end > 1:
+            s = s[1:end]
+    if "/" in s:
+        s = s.split("/", 1)[0].strip()
+    try:
+        return str(ipaddress.ip_address(s))
+    except ValueError:
+        pass
+    if s.count(":") == 1:
+        host, maybe_port = s.split(":", 1)
+        if maybe_port.isdigit():
+            try:
+                return str(ipaddress.ip_address(host.strip()))
+            except ValueError:
+                pass
+    return None
+
+
+_TRANSLATE_TO_DST_RE = re.compile(r"translate[_-]to[_-]dst\s*[:=]\s*([^\s,;]+)", re.IGNORECASE)
+
+
 def _extract_dnat_ip(obj: Any, source_ip: str, dest_ip: str) -> Optional[str]:
-    """Extract DNAT translated destination while ignoring SNAT `source-translation` subtrees."""
+    """Extract DNAT translated destination while ignoring SNAT subtrees and `translate_to_src`."""
     snat_skip = frozenset({
         "source-translation",
         "src-translation",
         "source_translation",
         "dynamic-ip-and-port",
+        "dynamic-ip",
+        "static-ip",
         "translated-source",
+        "translate-to-src",
+        "translate_to_src",
         "source",
         "src",
     })
     dnat_keys = ("translated-destination", "destination-translation", "destination", "dst", "ip")
+    src_norm = _extract_ip_addr(source_ip) or source_ip
+    dst_norm = _extract_ip_addr(dest_ip) or dest_ip
+
+    def _valid_dnat(raw_val: Any) -> Optional[str]:
+        ip_cand = _extract_ip_addr(raw_val)
+        if ip_cand and ip_cand != dst_norm and ip_cand != src_norm:
+            return ip_cand
+        return None
 
     def _walk(node: Any) -> Optional[str]:
         if isinstance(node, dict):
             for dkey in dnat_keys:
-                if dkey in node and isinstance(node[dkey], str):
-                    ip_cand = node[dkey].split(":")[0].split("/")[0].strip()
-                    try:
-                        ipaddress.ip_address(ip_cand)
-                        if ip_cand != dest_ip and ip_cand != source_ip:
-                            return ip_cand
-                    except ValueError:
-                        pass
+                if dkey in node:
+                    val = node[dkey]
+                    if isinstance(val, str):
+                        cand = _valid_dnat(val)
+                        if cand:
+                            return cand
             for k, v in node.items():
                 if str(k).lower() in snat_skip:
                     continue
@@ -466,6 +548,11 @@ def _extract_dnat_ip(obj: Any, source_ip: str, dest_ip: str) -> Optional[str]:
                 found = _walk(item)
                 if found:
                     return found
+        elif isinstance(node, str):
+            for m in _TRANSLATE_TO_DST_RE.finditer(node):
+                cand = _valid_dnat(m.group(1))
+                if cand:
+                    return cand
         return None
 
     return _walk(obj)
@@ -486,6 +573,28 @@ def _fetch_interface_zone_map(target_device: Optional[str] = None) -> Dict[str, 
     except Exception as exc:
         logger.debug(f"[PacketWalk] Interface-to-zone lookup skipped: {exc}")
     return if_to_zone
+
+
+def _extract_rule_name(data: Any) -> Optional[str]:
+    """Extract matched rule name across `<rule>`, `<rules><entry name=...>`, or `<entry name=...>` shapes."""
+    if not isinstance(data, dict):
+        return None
+    for candidate_key in ("rule", "rules", "entry"):
+        val = _find_yaml_val(data, candidate_key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if isinstance(val, list) and val:
+            val = val[0]
+        if isinstance(val, dict):
+            nested = val.get("entry") or val
+            if isinstance(nested, list) and nested:
+                nested = nested[0]
+            if isinstance(nested, dict):
+                for name_key in ("@name", "name", "rule", "entry"):
+                    nv = nested.get(name_key)
+                    if isinstance(nv, str) and nv.strip():
+                        return nv.strip()
+    return None
 
 
 def test_packet_walk(
@@ -528,19 +637,64 @@ def test_packet_walk(
         application=application,
         target_device=target_device,
     )
-    pbf_rule = _find_yaml_val(pbf_data, "rule") if isinstance(pbf_data, dict) else None
-    pbf_egress_intf = _find_yaml_val(pbf_data, "egress-interface") if isinstance(pbf_data, dict) else None
+    pbf_rule = _extract_rule_name(pbf_data)
+    pbf_action = str(_find_yaml_val(pbf_data, "action") or "").strip().lower() if isinstance(pbf_data, dict) else ""
+    pbf_egress_intf = (
+        (_find_yaml_val(pbf_data, "egress-interface") or _find_yaml_val(pbf_data, "interface"))
+        if isinstance(pbf_data, dict)
+        else None
+    )
+
+    if pbf_action == "discard":
+        walk_summary = {
+            "packet_walk": {
+                "flow": {
+                    "source": source_clean,
+                    "destination": destination_clean,
+                    "effective_post_nat_destination": destination_clean,
+                    "port": port_clean if port_clean is not None else "n/a",
+                    "protocol": protocol_clean,
+                    "application": application or "any",
+                },
+                "ingress_stage": {
+                    "ingress_interface": ingress_intf or "unknown",
+                    "from_zone": resolved_from_zone or "any",
+                },
+                "pbf_stage": {
+                    "matched_rule": pbf_rule or "none",
+                    "action": "discard",
+                    "override_egress_interface": pbf_egress_intf or "none",
+                },
+                "security_policy_stage": {
+                    "evaluated_from_zone": resolved_from_zone or "any",
+                    "evaluated_to_zone": "none",
+                    "evaluated_destination_ip": destination_clean,
+                    "rule": f"halted-by-pbf-discard ({pbf_rule or 'unnamed'})",
+                    "action": "discard",
+                    "index": None,
+                },
+            }
+        }
+        return yaml.safe_dump(walk_summary, sort_keys=False)
 
     pre_fib_data, pre_fib_err = _run_routing_fib_dict(
         ip=destination_clean, virtual_router=virtual_router, target_device=target_device
     )
-    if pre_fib_data is None:
+    if pre_fib_data is None and not pbf_egress_intf:
         return pre_fib_err or "ERROR: [test_packet_walk] Pre-NAT FIB lookup failed."
-    pre_fib_intf = _find_yaml_val(pre_fib_data, "interface") or _find_yaml_val(pre_fib_data, "egress-interface")
+    pre_fib_intf = (
+        (_find_yaml_val(pre_fib_data, "interface") or _find_yaml_val(pre_fib_data, "egress-interface"))
+        if isinstance(pre_fib_data, dict)
+        else None
+    )
     pre_fib_nh = (
-        _find_yaml_val(pre_fib_data, "next-hop")
-        or _find_yaml_val(pre_fib_data, "nexthop")
-        or _find_yaml_val(pre_fib_data, "ip")
+        (
+            _find_yaml_val(pre_fib_data, "next-hop")
+            or _find_yaml_val(pre_fib_data, "nexthop")
+            or _find_yaml_val(pre_fib_data, "ip")
+        )
+        if isinstance(pre_fib_data, dict)
+        else None
     )
     effective_pre_nat_intf = str(pbf_egress_intf or pre_fib_intf or "") or None
     pre_nat_to_zone = if_to_zone.get(effective_pre_nat_intf) if effective_pre_nat_intf else None
@@ -551,16 +705,11 @@ def test_packet_walk(
         port=port_clean,
         protocol=protocol_clean,
         from_zone=resolved_from_zone,
+        to_zone=pre_nat_to_zone,
         to_interface=effective_pre_nat_intf,
         target_device=target_device,
     )
-    nat_rule = _find_yaml_val(nat_data, "rule") if isinstance(nat_data, dict) else None
-    if not nat_rule and isinstance(nat_data, dict):
-        rules_block = _find_yaml_val(nat_data, "rules")
-        if isinstance(rules_block, dict):
-            nat_rule = rules_block.get("entry") or rules_block.get("rule")
-        elif isinstance(rules_block, str):
-            nat_rule = rules_block
+    nat_rule = _extract_rule_name(nat_data)
 
     translated_dst_ip = _extract_dnat_ip(nat_data, source_clean, destination_clean) if isinstance(nat_data, dict) else None
 
@@ -599,7 +748,7 @@ def test_packet_walk(
     )
     if sec_data is None:
         return sec_err or "ERROR: [test_packet_walk] Security policy match failed."
-    sec_rule = _find_yaml_val(sec_data, "rule") or _find_yaml_val(sec_data, "rules")
+    sec_rule = _extract_rule_name(sec_data)
     sec_action = _find_yaml_val(sec_data, "action")
     sec_index = _find_yaml_val(sec_data, "index") or _find_yaml_val(sec_data, "rule-idx")
 
@@ -609,7 +758,7 @@ def test_packet_walk(
                 "source": source_clean,
                 "destination": destination_clean,
                 "effective_post_nat_destination": translated_dst_ip or destination_clean,
-                "port": port_clean,
+                "port": port_clean if port_clean is not None else "n/a",
                 "protocol": protocol_clean,
                 "application": application or "any",
             },
@@ -619,10 +768,11 @@ def test_packet_walk(
             },
             "pbf_stage": {
                 "matched_rule": pbf_rule or "none",
+                "action": pbf_action or ("forward" if pbf_rule else "none"),
                 "override_egress_interface": pbf_egress_intf or "none",
             },
             "pre_nat_fib_stage": {
-                "egress_interface": pre_fib_intf or "unknown",
+                "egress_interface": pre_fib_intf or ("bypassed (pbf)" if pbf_egress_intf else "unknown"),
                 "next_hop": pre_fib_nh or "0.0.0.0",
                 "egress_zone": pre_nat_to_zone or "unknown",
             },
@@ -651,7 +801,7 @@ def test_packet_walk(
 
 
 def _parse_global_counters(xml_text: str) -> Dict[str, Dict[str, Any]]:
-    """Parse `show counter global` XML into `{name: {value, category, severity, desc}}`."""
+    """Parse `show counter global` XML into `{name: {value, category, severity, desc}}`, summing multi-DP entries."""
     counters: Dict[str, Dict[str, Any]] = {}
     root = fromstring(xml_text)
     for ent in root.findall(".//counters/entry") or root.findall(".//entry"):
@@ -659,8 +809,12 @@ def _parse_global_counters(xml_text: str) -> Dict[str, Dict[str, Any]]:
         val_raw = (ent.findtext("value") or "").strip()
         if not name or not val_raw.isdigit():
             continue
+        val_int = int(val_raw)
+        if name in counters:
+            counters[name]["value"] += val_int
+            continue
         counters[name] = {
-            "value": int(val_raw),
+            "value": val_int,
             "category": (ent.findtext("category") or "").strip(),
             "severity": (ent.findtext("severity") or "").strip(),
             "desc": (ent.findtext("desc") or "").strip(),
@@ -697,9 +851,11 @@ def get_counter_delta(
             return f"ERROR: [get_counter_delta] PAN-OS error: {err0}"
         c0 = _parse_global_counters(xml0)
 
+        t0 = time.monotonic()
         time.sleep(win)
 
         st1, xml1 = client.execute_op(cmd)
+        t1 = time.monotonic()
         if st1 != 200:
             return f"ERROR: [get_counter_delta] Second poll failed: HTTP {st1} - {xml1[:200]}"
         err1 = _extract_panos_xml_error(xml1)
@@ -709,6 +865,9 @@ def get_counter_delta(
     except Exception as exc:
         return f"ERROR: [get_counter_delta] failed: {exc}"
 
+    elapsed = t1 - t0
+    denom = elapsed if elapsed >= 0.05 else win
+
     deltas = []
     for name, info1 in c1.items():
         v0 = c0.get(name, {}).get("value", 0)
@@ -717,7 +876,7 @@ def get_counter_delta(
             entry: Dict[str, Any] = {
                 "name": name,
                 "delta": diff,
-                "rate_per_sec": round(diff / win, 2),
+                "rate_per_sec": round(diff / denom, 2),
                 "category": info1["category"],
                 "severity": info1["severity"],
             }
@@ -793,7 +952,7 @@ def execute_operational_command(cmd: str, target_device: Optional[str] = None) -
     effective_cmd = route_args["cmd"]
     cmd_lower = effective_cmd.lower()
 
-    if re.search(r"\bshow\s+session\s+all\b", cmd_lower) and not _NARROW_SESSION_FILTER_RE.search(cmd_lower):
+    if re.search(r"\bshow\s+session\s+all\b", cmd_lower) and not _has_narrow_session_filter(cmd_lower):
         active_cnt = -1
         try:
             probe_client = _get_pool().get_client(target_device)
@@ -812,6 +971,16 @@ def execute_operational_command(cmd: str, target_device: Optional[str] = None) -
                     f"HITL DENIED: Unbounded 'show session all' ({count_note}) rejected. "
                     "Provide a filter (e.g. 'show session all filter source <ip>')."
                 )
+
+    is_unbounded_user_dump = bool(
+        re.search(r"\bshow\s+user\s+ip-user-mapping\s+all\b", cmd_lower)
+        or (
+            re.search(r"\bshow\s+global-protect-gateway\s+(?:current-user|previous-user)\b", cmd_lower)
+            and not re.search(r"\b(?:user|gateway)\s+\S+", cmd_lower)
+        )
+    )
+    if is_unbounded_user_dump and not confirm_unbounded_session_dump(effective_cmd, -1, target_device):
+        return f"HITL DENIED: Unbounded PII dump '{effective_cmd}' rejected."
 
     logger.info(f"Executing OP on {target_device or 'default'}: {effective_cmd}")
 

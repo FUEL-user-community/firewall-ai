@@ -6,39 +6,26 @@ Redacts sensitive credential tags structurally, preserves XML attributes (such a
 PAN-OS `<member>` arrays into compact YAML lists.
 """
 
+from collections import Counter
+import re
 from typing import ClassVar, Dict, List, Set, Union
 import xml.etree.ElementTree as ET
 import yaml
+
+from core.safety.scrubber import PANOS_ENC_RE, SENSITIVE_TAG_NAMES
+
+_XML_DECL_RE = re.compile(r"<\?xml[^?]*\?>\s*", re.IGNORECASE)
 
 
 class ToxicXmlSanitizer:
     """Converts PAN-OS XML responses into compact YAML or Python dicts."""
 
-    # Exclude generic terms like 'key'/'hash' used by PAN-OS counters and ECMP config.
-    SENSITIVE_TAGS: ClassVar[Set[str]] = {
-        "phash",
-        "psk",
-        "pre-shared-key",
-        "password",
-        "secret",
-        "auth-key",
-        "bind-password",
-        "certificate-data",
-        "private-key",
-        "api-key",
-        "passphrase",
-        "shared-key",
-        "community",
-        "encrypted-password",
-        "bind-dn",
-        "access-key",
-        "secret-key",
-        "rsa-private-key",
-    }
+    SENSITIVE_TAGS: ClassVar[Set[str]] = set(SENSITIVE_TAG_NAMES)
 
     def _xml_to_dict(self, element: ET.Element) -> Union[Dict, str, List]:
         """Recursively normalize an XML element into dicts, lists (`<member>`), or strings."""
-        if element.tag.lower() in self.SENSITIVE_TAGS:
+        local_tag = element.tag.rsplit("}", 1)[-1].lower()
+        if local_tag in self.SENSITIVE_TAGS:
             return "[REDACTED]"
 
         children = list(element)
@@ -46,6 +33,8 @@ class ToxicXmlSanitizer:
             return [self._xml_to_dict(m) for m in children]
 
         text_content = str(element.text or "").strip()
+        if text_content and PANOS_ENC_RE.search(text_content):
+            text_content = PANOS_ENC_RE.sub("[REDACTED]", text_content)
         attribs = {k: str(v) for k, v in element.attrib.items()}
 
         if not children:
@@ -63,12 +52,11 @@ class ToxicXmlSanitizer:
         if text_content:
             result["#text"] = text_content
 
+        tag_counts = Counter(c.tag for c in children)
         for child in children:
             child_data = self._xml_to_dict(child)
-            if child.tag in result:
-                if not isinstance(result[child.tag], list):
-                    result[child.tag] = [result[child.tag]]
-                result[child.tag].append(child_data)
+            if tag_counts[child.tag] > 1:
+                result.setdefault(child.tag, []).append(child_data)
             else:
                 result[child.tag] = child_data
 
@@ -81,8 +69,13 @@ class ToxicXmlSanitizer:
             return ET.fromstring(raw_xml.encode("utf-8"))
         except Exception as exc:
             err_str = str(exc).lower()
-            if "junk after document element" in err_str or "extra content at the end of the document" in err_str:
-                return ET.fromstring(f"<root>\n{raw_xml}\n</root>".encode("utf-8"))
+            if (
+                "junk after document element" in err_str
+                or "extra content at the end of the document" in err_str
+                or "declaration not at start of entity" in err_str
+            ):
+                body = _XML_DECL_RE.sub("", raw_xml)
+                return ET.fromstring(f"<root>\n{body}\n</root>".encode("utf-8"))
             raise
 
     def parse_to_dict(self, raw_xml) -> Dict:
@@ -98,7 +91,7 @@ class ToxicXmlSanitizer:
             return ""
         try:
             clean_dict = self.parse_to_dict(raw_xml)
-            return yaml.dump(
+            return yaml.safe_dump(
                 clean_dict,
                 sort_keys=False,
                 default_flow_style=False,

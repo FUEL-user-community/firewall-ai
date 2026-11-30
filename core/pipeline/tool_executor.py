@@ -7,13 +7,12 @@ Pydantic schema / signature sanitization, and single-pass secret + IDPI scrubbin
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime
 import inspect
 import json
 import logging
 import os
-from typing import Any, Dict, Optional
 import time
+from typing import Any, Dict, Optional
 
 from core.pipeline.genai_compat import make_function_response_part
 from core.pipeline.outcomes import classify_outcome
@@ -87,7 +86,7 @@ class ToolExecutor:
                 fargs["target_device"] = self.default_target_device
 
         self.circuit_breaker.tick()
-        self.circuit_breaker.track_tool(fname, fargs)
+        self.circuit_breaker.track_tool(fname, self._normalize_for_tracking(fargs))
 
         result: Optional[str] = None
         blocked_by = ""
@@ -131,43 +130,64 @@ class ToolExecutor:
                 result = self._execute_with_cache(fname, fargs, trace_id)
             duration_ms = round((time.perf_counter() - t0) * 1000, 1)
 
+        matching_tool = next((t for t in self.tools if t.__name__ == fname), None)
+        is_macro = bool(getattr(matching_tool, "_is_macro", False))
         safe_raw = "" if result is None else strip_prompt_injection_markers(scrub(str(result)))
+        eff_blocked_by = blocked_by if result is not None else ""
+        status = classify_outcome(safe_raw, eff_blocked_by, is_macro=is_macro)
+        if status == "blocked" and not eff_blocked_by:
+            eff_blocked_by = "command_filter"
         limit = _max_output_chars()
         if len(safe_raw) > limit:
             orig_len = len(safe_raw)
+            note_idx = safe_raw.rfind("\n\n[EXECUTOR NOTE] ")
+            note_tail = safe_raw[note_idx:] if note_idx != -1 else ""
             safe_raw = (
                 safe_raw[:limit]
                 + f"\n\n[TRUNCATED: output exceeded {limit} chars ({orig_len} total); narrow your query with a filter or XPath.]"
+                + (note_tail if note_idx >= limit else "")
             )
-        status = classify_outcome(safe_raw, blocked_by if result is not None else "")
         scrubbed = f"{step_header(step_number, status)}\n{safe_raw}" if step_number is not None else safe_raw
         response_part = make_function_response_part(fname, scrubbed)
 
         return ToolResult(
             tool_name=fname,
             response_part=response_part,
-            blocked_by=blocked_by if result is not None else "",
+            blocked_by=eff_blocked_by,
             status=status,
             tool_args=fargs,
             raw_output=safe_raw,
             duration_ms=duration_ms,
         )
 
+    @classmethod
+    def _normalize_for_tracking(cls, val: Any) -> Any:
+        if isinstance(val, str):
+            return " ".join(val.split())
+        if isinstance(val, dict):
+            return {k: cls._normalize_for_tracking(v) for k, v in sorted(val.items())}
+        if isinstance(val, list):
+            return [cls._normalize_for_tracking(v) for v in val]
+        return val
+
     def _execute_with_cache(self, fname: str, fargs: dict, trace_id: str) -> str:
         clean_args = json.dumps(fargs, sort_keys=True, default=str)
         cache_key = f"{fname}:{clean_args}"
-        now = datetime.now()
+        bypass_cache = fargs.get("refresh") is True
 
-        if cache_key in self._tool_cache:
+        if not bypass_cache and cache_key in self._tool_cache:
             last_exec = self._tool_cache[cache_key][-1]
-            age = (now - last_exec["timestamp"]).total_seconds()
+            age = time.monotonic() - last_exec["ts"]
             if age < 5.0:
                 logger.info(f"[{trace_id}] [CACHE HIT] {fname} ({age:.1f}s ago)")
                 return last_exec["result"]
 
         result = self._raw_execute(fname, fargs, trace_id)
         if result is not None:
-            self._tool_cache.setdefault(cache_key, []).append({"timestamp": now, "result": result})
+            matching_tool = next((t for t in self.tools if t.__name__ == fname), None)
+            is_macro = bool(getattr(matching_tool, "_is_macro", False))
+            if classify_outcome(str(result), "", is_macro=is_macro) == "success":
+                self._tool_cache.setdefault(cache_key, []).append({"ts": time.monotonic(), "result": result})
         return result
 
     def _raw_execute(self, fname: str, fargs: dict, trace_id: str) -> str:

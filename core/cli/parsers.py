@@ -39,7 +39,7 @@ _PAGER_FOOTER_LINE_RE = re.compile(r"^(?:--more--|lines\s+\d+-\d+(?:/\d+)?(?:\s+
 
 _PANOS_PROMPT_PREFIX_RE = r"(?:[A-Za-z0-9_.+-]+\\)?[A-Za-z0-9_.+-]+@[A-Za-z0-9_.-]+(?:\([^)]+\))*"
 _PANOS_PROMPT_LINE_RE = re.compile(rf"^\s*{_PANOS_PROMPT_PREFIX_RE}([>#])(.*)$")
-_PANOS_PROMPT_TAIL_RE = re.compile(rf"{_PANOS_PROMPT_PREFIX_RE}([>#])\s*$")
+_PANOS_PROMPT_TAIL_RE = re.compile(rf"^\s*{_PANOS_PROMPT_PREFIX_RE}([>#])\s*$")
 
 
 def strip_ansi(text: str) -> str:
@@ -88,7 +88,9 @@ def fold_vt100_line_edits(raw_text: str) -> str:
                 continue
             if ch == "\r":
                 pos = 0
-            elif ch in ("\x08", "\x7f"):
+            elif ch == "\x08":
+                pos = max(0, pos - 1)
+            elif ch == "\x7f":
                 if pos > 0:
                     pos -= 1
                     del buf[pos : pos + 1]
@@ -99,6 +101,8 @@ def fold_vt100_line_edits(raw_text: str) -> str:
                     buf.append(ch)
                 pos += 1
             idx += 1
+        while len(buf) > pos and buf[-1] == " ":
+            buf.pop()
         folded_lines.append("".join(buf))
     return "\n".join(folded_lines)
 
@@ -162,11 +166,15 @@ def sanitize_ssh_capture(raw_pane_text: str) -> str:
     raw_lines = strip_ansi(fold_vt100_line_edits(raw_pane_text)).replace("\r", "").splitlines()
     raw_lines = [line for line in raw_lines if not _PAGER_FOOTER_LINE_RE.match(line.strip())]
     pem_scrubbed = _redact_pem_lines(raw_lines)
+    # Run multi-line scrub() BEFORE line-level drop so <private-key>/<phash> XML bodies are redacted intact.
+    pre_scrubbed = scrub("\n".join(pem_scrubbed))
     kept = [
-        line if line == "[REDACTED_PRIVATE_KEY]" else ("[REDACTED_CREDENTIAL_LINE]" if _SSH_SECRET_LINE_RE.search(line) else line)
-        for line in pem_scrubbed
+        line
+        if line == "[REDACTED_PRIVATE_KEY]"
+        else ("[REDACTED_CREDENTIAL_LINE]" if _SSH_SECRET_LINE_RE.search(line) else line)
+        for line in pre_scrubbed.splitlines()
     ]
-    return strip_prompt_injection_markers(scrub("\n".join(kept))).strip()
+    return strip_prompt_injection_markers("\n".join(kept)).strip()
 
 
 def detect_panos_prompt_mode(pane_tail: str) -> Optional[str]:
@@ -249,8 +257,31 @@ def parse_dual_plane_split(raw_after_prompt: str, in_bytes: bytes) -> Optional[D
     return None
 
 
+_SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
+_SSH_HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:%._-]+\]|[A-Za-z0-9][A-Za-z0-9._:-]{0,252})$")
+
+
+def validate_ssh_target(ssh_target: str) -> str:
+    """Validate `[user@]host` rejecting empty parts, whitespace/control chars, multi-`@`, and leading `-`."""
+    raw = (ssh_target or "").strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in raw):
+        raise ValueError("Invalid SSH target: empty or contains whitespace/control characters.")
+    if raw.count("@") > 1:
+        raise ValueError("Invalid SSH target: multiple '@' delimiters.")
+    user, host = raw.split("@", 1) if "@" in raw else ("", raw)
+    if "@" in raw and not _SSH_USER_RE.fullmatch(user):
+        raise ValueError(f"Invalid SSH username: {user!r}")
+    if not _SSH_HOST_RE.fullmatch(host) or host.startswith("-"):
+        raise ValueError(f"Invalid SSH host: {host!r}")
+    return raw
+
+
 def build_hardened_ssh_argv(ssh_target: str, ssh_port: int = 22) -> List[str]:
-    """Build OpenSSH argv disabling agent/port forwarding and local command execution."""
+    """Build OpenSSH argv disabling agent/port forwarding, local command execution, and option injection."""
+    clean_target = validate_ssh_target(ssh_target)
+    port_int = int(ssh_port or 22)
+    if not (1 <= port_int <= 65535):
+        raise ValueError(f"Invalid SSH port: {ssh_port!r}")
     argv = [
         "ssh",
         "-o",
@@ -264,9 +295,9 @@ def build_hardened_ssh_argv(ssh_target: str, ssh_port: int = 22) -> List[str]:
         "-o",
         "ServerAliveCountMax=3",
     ]
-    if ssh_port and int(ssh_port) != 22:
-        argv.extend(["-p", str(int(ssh_port))])
-    argv.append(ssh_target)
+    if port_int != 22:
+        argv.extend(["-p", str(port_int)])
+    argv.extend(["--", clean_target])
     return argv
 
 

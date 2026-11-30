@@ -13,13 +13,14 @@ Modes:
 """
 
 import argparse
+import codecs
 from contextlib import contextmanager
+import getpass
 import logging
 import os
 from pathlib import Path
 import re
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -31,7 +32,11 @@ from core.cli.meta_commands import (
     _brain_turn_signal_guard,
     _dispatch_shared_meta_command,
     _execute_brain_turn,
+    _print_quick_menu,
     _render_turn_output,
+    _write_private_file,
+    configure_readline_completion,
+    is_meta_command,
     parse_effort_prefix,
 )
 from core.cli.parsers import (
@@ -54,45 +59,75 @@ from core.cli.parsers import (
 )
 from core.cli.pty_ops import (
     _safe_pty_write,
+    _spawn_ssh_with_ctty,
     coalesce_pty_stdin_burst,
     drain_pty_ssh_command,
     resolve_ssh_port,
     resolve_ssh_target,
 )
+from core.panos.client import resolve_verify_ssl
 
-# Synchronize terminal HITL prompts behind any active `+ @` PTY drain so echo lines never collide.
+# Synchronize terminal HITL prompts behind any active `+ @` PTY drain and serialize concurrent HITL checks.
 _PTY_DRAIN_IDLE = threading.Event()
 _PTY_DRAIN_IDLE.set()
+_HITL_LOCK = threading.Lock()
+_ACTIVE_ABORT_LOCK = threading.Lock()
+_ACTIVE_ABORT_EVENT: Optional[threading.Event] = None
 
 REPO_ROOT = Path(__file__).resolve().parent
 logger = logging.getLogger(__name__)
 
 
+def _rl_prompt(prompt_str: str) -> str:
+    """Wrap ANSI CSI sequences with `\\001...\\002` so POSIX `readline` computes column width accurately."""
+    if os.name != "posix" or "\x1b[" not in prompt_str:
+        return prompt_str
+    return re.sub(r"(\x1b\[[0-9;]*m)", "\x01\\1\x02", prompt_str)
+
+
 def read_coalesced_input(prompt_str: str) -> str:
     """Read operator prompt and coalesce pasted multi-line bursts on POSIX TTYs within 50ms."""
-    first = input(prompt_str)
+    first = input(_rl_prompt(prompt_str))
     if os.name != "posix" or not sys.stdin.isatty():
         return first
     import select
 
-    lines = [first]
-    while True:
-        ready, _, _ = select.select([sys.stdin], [], [], 0.05)
+    try:
+        fd = sys.stdin.fileno()
+    except (OSError, ValueError):
+        return first
+
+    extra = bytearray()
+    while len(extra) < 65536:
+        ready, _, _ = select.select([fd], [], [], 0.05)
         if not ready:
             break
-        nxt = sys.stdin.readline()
-        if not nxt:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
             break
-        lines.append(nxt.rstrip("\r\n"))
-    return "\n".join(lines)
+        if not chunk:
+            break
+        extra.extend(chunk)
+    if not extra:
+        return first
+    tail_lines = extra.decode("utf-8", errors="replace").replace("\r\n", "\n").rstrip("\r\n").split("\n")
+    return "\n".join([first, *tail_lines])
+
+
+def _is_source_checkout(root: Path) -> bool:
+    """Return True only when running from a source checkout, never from `site-packages`."""
+    return (root / "pyproject.toml").is_file() and "site-packages" not in root.parts
 
 
 def _resolve_env_file() -> Path:
-    """Prefer CWD `.env` when present so standalone or multi-checkout invocations pick up local config."""
+    """Prefer CWD `.env`; avoid falling back into `site-packages/.env` on non-editable installs."""
     cwd_env = Path.cwd() / ".env"
     if cwd_env.is_file():
         return cwd_env
-    return REPO_ROOT / ".env"
+    if _is_source_checkout(REPO_ROOT) and (REPO_ROOT / ".env").is_file():
+        return REPO_ROOT / ".env"
+    return cwd_env if not _is_source_checkout(REPO_ROOT) else (REPO_ROOT / ".env")
 
 
 def _run_models_list() -> int:
@@ -186,6 +221,82 @@ def _run_preflight_check() -> int:
     return 0 if ok else 1
 
 
+DEFAULT_PIPE_ANALYSIS_QUERY = "Analyze the piped command output for anomalies, health, and operational risks."
+
+
+def _render_startup_banner(target_disp: str, brain, symbiotic: bool, quiet: bool = False) -> None:
+    """Render compact 3-line NetSec Ops orientation card (or 1-line veteran mode with `--quiet`)."""
+    from core.pipeline.model_config import get_gemini_model, get_thinking_level
+
+    model_name = get_gemini_model()
+    effort = get_thinking_level("default", model_name=model_name)
+    policy_mode = getattr(getattr(brain, "policy", None), "mode", "READ_ONLY")
+    mode_col = C_GREEN if policy_mode == "READ_ONLY" else C_YELLOW
+    tls_unverified = not resolve_verify_ssl()
+    tls_tag = f"  ·  {C_YELLOW}TLS:UNVERIFIED{C_RESET}" if tls_unverified else ""
+    is_quiet = quiet or os.getenv("NEO_QUIET", "").strip().lower() in ("1", "true", "yes")
+
+    if is_quiet:
+        hint = "@? menu, @status runtime" if symbiotic else "/? menu, /status runtime"
+        print(
+            f"{C_BOLD}{C_GREEN}NEO{C_RESET} {C_DIM}·{C_RESET} {target_disp} {C_DIM}·{C_RESET} "
+            f"{model_name} ({effort}) {C_DIM}·{C_RESET} {mode_col}{policy_mode}{C_RESET}{tls_tag}  "
+            f"{C_DIM}({hint}){C_RESET}"
+        )
+        return
+
+    action_line = (
+        f"Ask: {C_CYAN}@ <anything>{C_RESET} {C_DIM}(sees SSH output){C_RESET}  ·  "
+        f"Pipe: {C_CYAN}<cmd> | @{C_RESET}  ·  Help: {C_CYAN}@?{C_RESET}"
+        if symbiotic
+        else f"Ask anything about this firewall  ·  Menu: {C_CYAN}/?{C_RESET}  ·  {C_CYAN}/profile{C_RESET}"
+    )
+    print(
+        f"{C_DIM}┌─ {C_BOLD}{C_GREEN}NEO · PAN-OS Read-Only{C_RESET}{C_DIM} ────────────────────────────────────{C_RESET}\n"
+        f"{C_DIM}│{C_RESET} {target_disp}  {C_DIM}·{C_RESET}  {model_name} ({effort})  {C_DIM}·{C_RESET}  "
+        f"{mode_col}{policy_mode}{C_RESET}{tls_tag}\n"
+        f"{C_DIM}│{C_RESET} {action_line}\n"
+        f"{C_DIM}└─────────────────────────────────────────────────────────────{C_RESET}\n"
+    )
+
+
+def _run_init_wizard(env_path: Optional[Path] = None, run_check: bool = True) -> int:
+    """Interactive first-run `.env` credential setup (`0o600` on POSIX, masked keys)."""
+    target_env = env_path or _resolve_env_file()
+    print(
+        f"\n{C_BOLD}── NEO Credential Bootstrap ({target_env}) ──{C_RESET}\n"
+        f"{C_DIM}Writes local .env (mode 0600, gitignored). Secrets are purged from os.environ\n"
+        f"before OpenSSH or Gemini calls. Use a read-only PAN-OS XML-API admin key.{C_RESET}\n"
+    )
+    try:
+        fw_host = input("  1/4  Firewall host/IP [192.168.1.254]   : ").strip() or "192.168.1.254"
+        panos_key = getpass.getpass("  2/4  PAN-OS read-only XML-API key (masked): ").strip()
+        gemini_key = getpass.getpass("  3/4  Gemini API key (masked)              : ").strip()
+        verify_ans = input("  4/4  Verify firewall TLS cert? [Y/n]      : ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print(f"\n{C_DIM}[init cancelled]{C_RESET}")
+        return 1
+
+    verify_ssl = "false" if verify_ans in ("n", "no", "false", "0") else "true"
+    lines = [
+        "# NEO — Read-Only PAN-OS Diagnostic Console Configuration",
+        f"GEMINI_API_KEY={gemini_key}",
+        f"PANOS_API_KEY={panos_key}",
+        f"PANOS_HOSTNAME={fw_host}",
+        f"PANOS_VERIFY_SSL={verify_ssl}",
+        "GEMINI_MODEL=gemini-3.1-pro-preview",
+    ]
+    if not _write_private_file(target_env, "\n".join(lines) + "\n", interactive_overwrite=True, mkdir_parents=True):
+        return 1
+
+    print(f"\n{C_GREEN}[ok]{C_RESET} Wrote {target_env} ({'0600' if os.name == 'posix' else 'local'}).")
+    if not run_check:
+        return 0
+    print(f"{C_DIM}Running preflight (--check)...{C_RESET}\n")
+    load_dotenv(dotenv_path=target_env, override=True)
+    return _run_preflight_check()
+
+
 def bootstrap_secure_runtime(
     quiet: bool = False,
     tty_guard_factory: Optional[Callable[[], Any]] = None,
@@ -213,7 +324,7 @@ def bootstrap_secure_runtime(
         fw_label = f"offline ({exc})"
 
     brain = CoreBrain()
-    purged_count = seal_runtime_secrets()
+    purged_count = seal_runtime_secrets(extra_files=(env_file,))
 
     @contextmanager
     def _noop_ctx():
@@ -222,11 +333,38 @@ def bootstrap_secure_runtime(
     guard_ctx = tty_guard_factory or _noop_ctx
 
     def _hitl_prompt(req: ApprovalRequest) -> bool:
-        if not sys.stdin.isatty():
+        if sys.stdin is None or not sys.stdin.isatty():
             return False
         _PTY_DRAIN_IDLE.wait()
-        with guard_ctx():
-            ans = input(f"\n{C_YELLOW}[HITL] Approve action '{req.summary}'? [y/N]: {C_RESET}").strip().lower()
+        with _HITL_LOCK, guard_ctx():
+            prompt_txt = f"\n{C_YELLOW}[HITL] Approve action '{req.summary}'? [y/N]: {C_RESET}"
+            if os.name == "posix":
+                try:
+                    import select
+
+                    stdin_fd = sys.stdin.fileno()
+                    stdout_fd = sys.stdout.fileno()
+                    os.write(stdout_fd, prompt_txt.encode("utf-8", errors="replace"))
+                    buf = bytearray()
+                    while len(buf) < 128:
+                        with _ACTIVE_ABORT_LOCK:
+                            ab = _ACTIVE_ABORT_EVENT
+                        if ab is not None and ab.is_set():
+                            return False
+                        rdy, _, _ = select.select([stdin_fd], [], [], 0.1)
+                        if not rdy:
+                            continue
+                        ch = os.read(stdin_fd, 64)
+                        if not ch:
+                            return False
+                        buf.extend(ch)
+                        if b"\n" in buf or b"\r" in buf:
+                            break
+                    ans = buf.decode("utf-8", errors="replace").strip().lower()
+                    return ans in ("y", "yes")
+                except (OSError, ValueError):
+                    pass
+            ans = input(_rl_prompt(prompt_txt)).strip().lower()
             return ans in ("y", "yes")
 
     brain.set_hitl(TerminalHITLProvider(prompt_fn=_hitl_prompt))
@@ -234,7 +372,7 @@ def bootstrap_secure_runtime(
 
 
 def _maybe_sp3_overlay(ssh_cmd: str, target_device: Optional[str]) -> str:
-    """Attach a 6-stage SP3 packet walk when the operator runs `test *-policy-match` via `+ @` / `| @`."""
+    """Return raw 6-stage SP3 packet-walk YAML when operator runs `test *-policy-match` via `+ @` / `| @`."""
     tup = extract_panos_test_match_tuple(ssh_cmd)
     if not tup:
         return ""
@@ -250,11 +388,7 @@ def _maybe_sp3_overlay(ssh_cmd: str, target_device: Optional[str]) -> str:
             target_device=target_device,
         )
         if sp3_yaml and not sp3_yaml.startswith("ERROR:"):
-            return (
-                f"\n\n<sp3_cross_plane_verification command={ssh_cmd!r}>\n"
-                f"{sp3_yaml.strip()}\n"
-                f"</sp3_cross_plane_verification>"
-            )
+            return f"cmd={ssh_cmd}\n{sp3_yaml.strip()}"
     except Exception as exc:
         logger.debug(f"[SP3] Overlay skipped: {exc}")
     return ""
@@ -278,26 +412,27 @@ def execute_dual_plane_turn(
 
     neo_cmd = normalize_dual_neo_query(neo_raw_cmd)
     if not neo_cmd:
-        return drain_pty_ssh_command(master_fd, echo_stdout=True)
+        if op_char == "|":
+            neo_cmd = DEFAULT_PIPE_ANALYSIS_QUERY
+        else:
+            return drain_pty_ssh_command(master_fd, echo_stdout=True)
 
     if op_char == "|":
         raw_ssh_out = drain_pty_ssh_command(master_fd, echo_stdout=True)
         sys.stdout.write("\n")
         sys.stdout.flush()
-        piped_ctx = sanitize_ssh_capture(f"$ {ssh_cmd}\n{raw_ssh_out}"[-8192:]) + _maybe_sp3_overlay(ssh_cmd, target_device)
+        piped_ctx = sanitize_ssh_capture(f"$ {ssh_cmd}\n{raw_ssh_out}"[-8192:])
+        sp3_ctx = _maybe_sp3_overlay(ssh_cmd, target_device)
         if not _dispatch_shared_meta_command(
             neo_cmd, brain=brain, state_box=state_box, symbiotic=True, target_device=target_device
         ):
-            state_box["last_result"] = _execute_brain_turn(
-                brain,
-                neo_cmd,
-                target_device=target_device,
-                ssh_context=piped_ctx,
-            )
+            turn_kw: Dict[str, Any] = {"target_device": target_device, "ssh_context": piped_ctx}
+            if sp3_ctx:
+                turn_kw["sp3_overlay"] = sp3_ctx
+            state_box["last_result"] = _execute_brain_turn(brain, neo_cmd, **turn_kw)
         return raw_ssh_out
 
-    first_tok = neo_cmd.lower().split()[0] if neo_cmd.split() else ""
-    if first_tok in ("help", "reset", "mem", "why", "raw", "profile", "walk", "macro", "diff", "delta", "export"):
+    if is_meta_command(neo_cmd, symbiotic=True):
         raw_ssh_out = drain_pty_ssh_command(master_fd, echo_stdout=True)
         sys.stdout.write("\n")
         sys.stdout.flush()
@@ -309,21 +444,28 @@ def execute_dual_plane_turn(
     ssh_draining = [True]
     res_holder: Dict[str, Any] = {}
     err_holder: List[Exception] = []
-    concurrent_ctx = ssh_ring_snapshot + _maybe_sp3_overlay(ssh_cmd, target_device)
+    concurrent_ctx = ssh_ring_snapshot
+    sp3_ctx = _maybe_sp3_overlay(ssh_cmd, target_device)
     effort_mode, eff_query = parse_effort_prefix(neo_cmd)
 
     with _brain_turn_signal_guard(silent_flag=ssh_draining) as (abort_event, _buffered_status, latest_status):
+        global _ACTIVE_ABORT_EVENT
+        with _ACTIVE_ABORT_LOCK:
+            _ACTIVE_ABORT_EVENT = abort_event
+
         def _bg_worker() -> None:
             try:
-                res_holder["res"] = brain.investigate(
-                    eff_query,
-                    status_callback=_buffered_status,
-                    target_device=target_device,
-                    target_mode=effort_mode,
-                    abort_event=abort_event,
-                    return_details=True,
-                    ssh_context=concurrent_ctx,
-                )
+                inv_kw: Dict[str, Any] = {
+                    "status_callback": _buffered_status,
+                    "target_device": target_device,
+                    "target_mode": effort_mode,
+                    "abort_event": abort_event,
+                    "return_details": True,
+                    "ssh_context": concurrent_ctx,
+                }
+                if sp3_ctx:
+                    inv_kw["sp3_overlay"] = sp3_ctx
+                res_holder["res"] = brain.investigate(eff_query, **inv_kw)
             except Exception as exc:
                 err_holder.append(exc)
 
@@ -331,12 +473,14 @@ def execute_dual_plane_turn(
         _PTY_DRAIN_IDLE.clear()
         try:
             worker.start()
-            raw_ssh_out = drain_pty_ssh_command(master_fd, echo_stdout=True)
+            raw_ssh_out = drain_pty_ssh_command(master_fd, echo_stdout=True, abort_event=abort_event)
             sys.stdout.write("\n")
             sys.stdout.flush()
         finally:
             ssh_draining[0] = False
             _PTY_DRAIN_IDLE.set()
+            with _ACTIVE_ABORT_LOCK:
+                _ACTIVE_ABORT_EVENT = None
         if worker.is_alive() and latest_status[0]:
             sys.stdout.write(f"\r\033[K{C_DIM}  ⟳ {latest_status[0]}{C_RESET}")
             sys.stdout.flush()
@@ -361,6 +505,7 @@ def run_symbiotic_ssh(
     ssh_spec: str,
     explicit_device: Optional[str] = None,
     thinking_override: Optional[str] = None,
+    quiet: bool = False,
 ) -> int:
     """Wrap OpenSSH in a POSIX PTY with inline `@`, `+ @`, and `| @` XML-API diagnostics."""
     if os.name != "posix":
@@ -375,7 +520,12 @@ def run_symbiotic_ssh(
     import tty
 
     load_dotenv(dotenv_path=_resolve_env_file(), override=True)
-    ssh_target, resolved_dev = resolve_ssh_target(ssh_spec, explicit_device=explicit_device)
+    try:
+        ssh_target, resolved_dev = resolve_ssh_target(ssh_spec, explicit_device=explicit_device)
+        ssh_argv = build_hardened_ssh_argv(ssh_target, ssh_port=resolve_ssh_port(resolved_dev))
+    except ValueError as exc:
+        print(f"{C_RED}Error: {exc}{C_RESET}")
+        return 1
     stdin_fd = sys.stdin.fileno()
     is_tty = os.isatty(stdin_fd)
     orig_termios = termios.tcgetattr(stdin_fd) if is_tty else None
@@ -402,22 +552,16 @@ def run_symbiotic_ssh(
             if was_raw:
                 _enter_raw()
 
-    brain, fw_label, purged_count = bootstrap_secure_runtime(quiet=False, tty_guard_factory=_cooked_guard)
+    is_quiet = quiet or os.getenv("NEO_QUIET", "").strip().lower() in ("1", "true", "yes")
+    brain, fw_label, purged_count = bootstrap_secure_runtime(quiet=is_quiet, tty_guard_factory=_cooked_guard)
     if thinking_override:
         os.environ["GEMINI_THINKING_LEVEL"] = thinking_override
-    tool_count = len(getattr(brain, "tools", []) or [])
-    alias_badge = f" [{resolved_dev}]" if resolved_dev else (f" [{fw_label}]" if fw_label.startswith("offline") else "")
-    tls_unverified = os.getenv("PANOS_VERIFY_SSL", "true").strip().lower() in ("false", "0", "no")
-    tls_badge = f"  {C_DIM}│{C_RESET}  {C_YELLOW}tls:unverified{C_RESET}" if tls_unverified else ""
-    policy_mode = getattr(getattr(brain, "policy", None), "mode", "READ_ONLY")
-    mode_col = C_GREEN if policy_mode == "READ_ONLY" else C_YELLOW
+    configure_readline_completion(brain, prefix="")
 
-    print(
-        f"{C_BOLD}{C_GREEN}NEO · PAN-OS SSH assistant{C_RESET}  {C_DIM}│{C_RESET}  "
-        f"{ssh_target}{alias_badge}  {C_DIM}│{C_RESET}  tools:{tool_count}  {C_DIM}│{C_RESET}  "
-        f"{mode_col}{policy_mode}{C_RESET}  {C_DIM}│{C_RESET}  keys-purged:{purged_count}{tls_badge}"
-    )
-    print(f"{C_DIM}At any PAN-OS '>' or '#' prompt, type '@' at column 0 to ask NEO ('@help' for commands).{C_RESET}\n")
+    alias_badge = f" [{resolved_dev}]" if resolved_dev else (f" [{fw_label}]" if fw_label.startswith("offline") else "")
+    target_disp = f"{ssh_target}{alias_badge}"
+    tls_unverified = not resolve_verify_ssl()
+    _render_startup_banner(target_disp=target_disp, brain=brain, symbiotic=True, quiet=quiet)
 
     master_fd, slave_fd = pty.openpty()
 
@@ -431,14 +575,7 @@ def run_symbiotic_ssh(
             logger.debug(f"[SSH] Window size ioctl skipped: {ws_err}")
 
     _sync_winsize()
-    proc = subprocess.Popen(
-        build_hardened_ssh_argv(ssh_target, ssh_port=resolve_ssh_port(resolved_dev)),
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        close_fds=True,
-        start_new_session=True,
-    )
+    proc = _spawn_ssh_with_ctty(ssh_argv, slave_fd)
     os.close(slave_fd)
 
     prev_winch = signal.getsignal(signal.SIGWINCH)
@@ -447,7 +584,15 @@ def run_symbiotic_ssh(
     authenticated = False
     ssh_ring = ""
     tail_buf = ""
-    state_box: Dict[str, Any] = {"last_result": {}}
+    pty_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    state_box: Dict[str, Any] = {
+        "last_result": {},
+        "runtime_meta": {
+            "target": target_disp,
+            "purged_count": purged_count,
+            "tls_unverified": tls_unverified,
+        },
+    }
 
     def _get_scrubbed_ring() -> str:
         if not authenticated:
@@ -460,8 +605,8 @@ def run_symbiotic_ssh(
 
     def _flush_short_echo(wait_sec: float = 0.08) -> None:
         nonlocal tail_buf
-        deadline = time.time() + wait_sec
-        while time.time() < deadline:
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
             rdy, _, _ = select.select([master_fd], [], [], 0.02)
             if not rdy:
                 break
@@ -472,7 +617,7 @@ def run_symbiotic_ssh(
             if not chunk:
                 break
             os.write(sys.stdout.fileno(), chunk)
-            tail_buf = (tail_buf + chunk.decode("utf-8", errors="replace"))[-512:]
+            tail_buf = (tail_buf + pty_decoder.decode(chunk, final=False))[-512:]
 
     try:
         _enter_raw()
@@ -487,7 +632,7 @@ def run_symbiotic_ssh(
                 if not data:
                     break
                 os.write(sys.stdout.fileno(), data)
-                decoded = data.decode("utf-8", errors="replace")
+                decoded = pty_decoder.decode(data, final=False)
                 tail_buf = (tail_buf + decoded)[-512:]
                 if detect_panos_prompt_mode(tail_buf) is not None:
                     authenticated = True
@@ -586,27 +731,34 @@ def run_symbiotic_ssh(
                     with _cooked_guard():
                         sys.stdout.write(f"{C_CYAN}@{C_RESET} ")
                         sys.stdout.flush()
+                        cancelled = False
                         try:
-                            rest = read_coalesced_input("") if not prefill or not in_bytes.endswith((b"\r", b"\n")) else ""
+                            rest = read_coalesced_input("") if not in_bytes.endswith((b"\r", b"\n")) else ""
                             inline_cmd = (prefill + rest).strip()
                         except (EOFError, KeyboardInterrupt):
                             inline_cmd = ""
+                            cancelled = True
                             print()
 
                         if inline_cmd:
-                            if not _dispatch_shared_meta_command(
-                                inline_cmd,
-                                brain=brain,
-                                state_box=state_box,
-                                symbiotic=True,
-                                target_device=resolved_dev,
-                            ):
-                                state_box["last_result"] = _execute_brain_turn(
-                                    brain,
+                            try:
+                                if not _dispatch_shared_meta_command(
                                     inline_cmd,
+                                    brain=brain,
+                                    state_box=state_box,
+                                    symbiotic=True,
                                     target_device=resolved_dev,
-                                    ssh_context=_get_scrubbed_ring(),
-                                )
+                                ):
+                                    state_box["last_result"] = _execute_brain_turn(
+                                        brain,
+                                        inline_cmd,
+                                        target_device=resolved_dev,
+                                        ssh_context=_get_scrubbed_ring(),
+                                    )
+                            except Exception as exc:
+                                print(f"\n{C_RED}[error] NEO query failed — SSH session preserved: {exc}{C_RESET}\n")
+                        elif not cancelled:
+                            _print_quick_menu(symbiotic=True)
                     if not _safe_pty_write(master_fd, b"\r"):
                         with _cooked_guard():
                             print(f"\n{C_YELLOW}[ssh] Remote SSH session closed during turn.{C_RESET}")
@@ -638,21 +790,26 @@ def run_symbiotic_ssh(
     return proc.returncode or 0
 
 
-def run_repl(brain, fw_label: str, purged_count: int, target_device: Optional[str] = None) -> int:
+def run_repl(
+    brain,
+    fw_label: str,
+    purged_count: int,
+    target_device: Optional[str] = None,
+    quiet: bool = False,
+) -> int:
     """Run interactive standalone diagnostic REPL over PAN-OS XML-API."""
-    tool_count = len(getattr(brain, "tools", []) or [])
-    tls_unverified = os.getenv("PANOS_VERIFY_SSL", "true").strip().lower() in ("false", "0", "no")
-    tls_badge = f"  {C_DIM}│{C_RESET}  {C_YELLOW}tls:unverified{C_RESET}" if tls_unverified else ""
-    policy_mode = getattr(getattr(brain, "policy", None), "mode", "READ_ONLY")
-    mode_col = C_GREEN if policy_mode == "READ_ONLY" else C_YELLOW
-    print(
-        f"{C_BOLD}{C_GREEN}NEO // PAN-OS DIAGNOSTIC{C_RESET}  {C_DIM}│{C_RESET}  "
-        f"{fw_label}  {C_DIM}│{C_RESET}  tools:{tool_count}  {C_DIM}│{C_RESET}  "
-        f"{mode_col}{policy_mode}{C_RESET}  {C_DIM}│{C_RESET}  keys-purged:{purged_count}{tls_badge}"
-    )
-    print(f"{C_DIM}Type '/help' for local commands ('/why', '/raw N', '/mem', '/reset', '/exit') or run '--ssh fw-hq'.{C_RESET}\n")
+    configure_readline_completion(brain, prefix="/")
+    tls_unverified = not resolve_verify_ssl()
+    _render_startup_banner(target_disp=fw_label, brain=brain, symbiotic=False, quiet=quiet)
 
-    state_box: Dict[str, Any] = {"last_result": {}}
+    state_box: Dict[str, Any] = {
+        "last_result": {},
+        "runtime_meta": {
+            "target": fw_label,
+            "purged_count": purged_count,
+            "tls_unverified": tls_unverified,
+        },
+    }
 
     while True:
         mem_len = len(brain.get_resident_memory_snapshot())
@@ -668,15 +825,21 @@ def run_repl(brain, fw_label: str, purged_count: int, target_device: Optional[st
         q = raw_in.strip()
         if not q:
             continue
+        if q in ("/", "?"):
+            _print_quick_menu(symbiotic=False)
+            continue
         if q.lower() in ("/exit", "/quit", "exit", "quit"):
             break
 
-        if q.startswith("/") and _dispatch_shared_meta_command(
-            q[1:], brain=brain, state_box=state_box, symbiotic=False, target_device=target_device
-        ):
-            continue
+        try:
+            if q.startswith("/") and _dispatch_shared_meta_command(
+                q[1:], brain=brain, state_box=state_box, symbiotic=False, target_device=target_device
+            ):
+                continue
 
-        state_box["last_result"] = _execute_brain_turn(brain, q, target_device=target_device)
+            state_box["last_result"] = _execute_brain_turn(brain, q, target_device=target_device)
+        except Exception as exc:
+            print(f"\n{C_RED}[error] Turn failed: {exc}{C_RESET}\n")
 
     return 0
 
@@ -697,6 +860,7 @@ def main() -> int:
     parser.add_argument("--ssh", type=str, default=None, metavar="ALIAS_OR_HOST", help="Wrap OpenSSH in a POSIX PTY ('--ssh fw-hq')")
     parser.add_argument("--device", type=str, default=None, help="Target firewall alias from config/devices.yaml")
     parser.add_argument("--check", action="store_true", help="Run pre-flight configuration check and exit")
+    parser.add_argument("--init", action="store_true", help="Interactive first-run .env credential setup and preflight")
     parser.add_argument("--models", action="store_true", help="List available Gemini models for your API key and exit")
     parser.add_argument(
         "--thinking",
@@ -705,6 +869,7 @@ def main() -> int:
         help="Override Gemini thinking effort level (overrides GEMINI_THINKING_LEVEL)",
     )
     parser.add_argument("-q", "--query", type=str, default=None, help="Execute a single query and exit")
+    parser.add_argument("--quiet", action="store_true", help="Collapse startup banner to 1 compact line (or set NEO_QUIET=1)")
     parser.add_argument("--verbose", action="store_true", help="Show INFO-level internal pipeline logs")
     args = parser.parse_args()
 
@@ -714,6 +879,9 @@ def main() -> int:
         datefmt="%H:%M:%S",
     )
 
+    if args.init:
+        return _run_init_wizard()
+
     if args.models:
         return _run_models_list()
 
@@ -721,17 +889,29 @@ def main() -> int:
         load_dotenv(dotenv_path=_resolve_env_file(), override=True)
         return _run_preflight_check()
 
-    if args.ssh:
-        return run_symbiotic_ssh(args.ssh, explicit_device=args.device, thinking_override=args.thinking)
+    if not args.query and not _resolve_env_file().is_file() and sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            ans = input(f"{C_YELLOW}No .env found. Run quick credential setup now? [Y/n]: {C_RESET}").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = "n"
+            print()
+        if ans in ("", "y", "yes"):
+            rc_init = _run_init_wizard(run_check=True)
+            if rc_init != 0:
+                return rc_init
 
-    brain, fw_label, purged_count = bootstrap_secure_runtime(quiet=bool(args.query))
+    if args.ssh:
+        return run_symbiotic_ssh(args.ssh, explicit_device=args.device, thinking_override=args.thinking, quiet=args.quiet)
+
+    is_quiet = bool(args.query) or args.quiet or os.getenv("NEO_QUIET", "").strip().lower() in ("1", "true", "yes")
+    brain, fw_label, purged_count = bootstrap_secure_runtime(quiet=is_quiet)
     if args.thinking:
         os.environ["GEMINI_THINKING_LEVEL"] = args.thinking
     if args.query:
         _execute_brain_turn(brain, args.query, target_device=args.device)
         return 0
 
-    return run_repl(brain, fw_label, purged_count, target_device=args.device)
+    return run_repl(brain, fw_label, purged_count, target_device=args.device, quiet=args.quiet)
 
 
 if __name__ == "__main__":

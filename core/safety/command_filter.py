@@ -19,10 +19,16 @@ class CommandFilter:
 
     ALLOWED_PREFIXES = (
         "show ",
-        "test ",
         "find command ",
         "ping ",
         "traceroute ",
+        "test security-policy-match ",
+        "test nat-policy-match ",
+        "test pbf-policy-match ",
+        "test routing fib-lookup ",
+        "test url ",
+        "test url-info-cloud ",
+        "test url-info-host ",
     )
 
     ELEVATED_WRITE_PREFIXES = (
@@ -39,10 +45,7 @@ class CommandFilter:
     )
 
     ALLOWED_EXACT = (
-        "show",
-        "test",
         "request license info",
-        "request system software check",
         "request system info",
         "show config list changes",
     )
@@ -56,50 +59,88 @@ class CommandFilter:
         "<show><config><list><changes/></list></config></show>",
     )
 
+    WRITE_VERBS = frozenset({
+        "clear",
+        "set",
+        "delete",
+        "configure",
+        "commit",
+        "debug",
+        "load",
+        "save",
+        "scp",
+        "tftp",
+        "ftp",
+        "reboot",
+        "shutdown",
+    })
+
     BLOCKED_PATTERNS = (
-        r"^\s*show\s+config\b",
-        r"\brequest\s+restart\b",
-        r"\brequest\s+system\s+private-data-reset\b",
+        r"^show config\b",
+        r"^show running-config\b",
+        r"^show system state\b",
+        r"^show tech-support\b",
+        r"\brequest restart\b",
+        r"\brequest shutdown\b",
+        r"\brequest system private-data-reset\b",
         r"\bdebug\b",
-        r"^\s*set\b",
-        r"\bset\s+",
-        r"^\s*delete\b",
-        r"\bdelete\s+",
-        r"^\s*configure\b",
-        r"\bconfigure\s+",
-        r"\btest\s+vpn\s+(?:ike-sa|ipsec-sa)\b",
+        r"(?:^|\s)(?:set|delete|configure)\b",
+        r"\btest vpn (?:ike-sa|ipsec-sa)\b",
+        r"\btest authentication\b",
         r"\breboot\b",
         r"\bshutdown\b",
     )
+
+    @staticmethod
+    def _norm(cmd: str) -> str:
+        return " ".join(cmd.split()).lower()
 
     @classmethod
     def is_write_command(cls, cmd: str) -> bool:
         """Return True when `cmd` is a state-mutating operational command."""
         if not cmd or not isinstance(cmd, str):
             return False
-        cmd_lower = cmd.strip().lower()
-        return cmd_lower in cls.ELEVATED_WRITE_EXACT or any(
-            cmd_lower.startswith(p) for p in cls.ELEVATED_WRITE_PREFIXES
-        )
+        norm = cls._norm(cmd)
+        if not norm or norm in cls.ALLOWED_EXACT:
+            return False
+        head = norm.split(" ", 1)[0]
+        if head in cls.WRITE_VERBS or head == "request":
+            return True
+        if norm in cls.ELEVATED_WRITE_EXACT or any(norm.startswith(p) for p in cls.ELEVATED_WRITE_PREFIXES):
+            return True
+        return norm.startswith(("test vpn ", "test authentication"))
+
+    @staticmethod
+    def _validate_int_param(cmd_norm: str, name: str, lo: int, hi: int, required: bool = False) -> Tuple[bool, str]:
+        vals = re.findall(rf"(?:^|\s){re.escape(name)}\s+(\S+)", cmd_norm)
+        if len(vals) > 1:
+            return False, f"Duplicate '{name}' parameter is not permitted."
+        if not vals:
+            return (False, f"Requires explicit '{name} <{lo}-{hi}>' to prevent unbounded probes.") if required else (True, "")
+        raw = vals[0].strip("'\"")
+        if not re.fullmatch(r"[0-9]+", raw) or not (lo <= int(raw) <= hi):
+            return False, f"Parameter '{name}' must be an integer between {lo} and {hi}."
+        return True, ""
 
     @classmethod
     def is_allowed(cls, cmd: str, policy_mode: str = "READ_ONLY") -> Tuple[bool, str]:
         """Validate `cmd` against chaining operators, XML tags, blocks, and read-only prefixes."""
+        _ = policy_mode
         if not cmd or not isinstance(cmd, str):
             return False, "Command must be a non-empty string."
 
         cmd_clean = cmd.strip()
-        cmd_lower = cmd_clean.lower()
+        cmd_norm = cls._norm(cmd_clean)
 
         if re.search(r"[\r\n;&`$]", cmd_clean):
             logger.warning(f"[CMDFILTER] BLOCKED command chaining or line break: {cmd_clean[:80]}")
             return False, "Commands must not contain line breaks or command chaining operators (; & ` $)."
 
-        if cmd_lower in cls.ALLOWED_XML_EXACT:
+        if cmd_clean.lower() in cls.ALLOWED_XML_EXACT:
             logger.info(f"[CMDFILTER] ALLOWED (verified XML): {cmd_clean[:80]}")
             return True, "Allowed (verified XML operational command)"
 
-        if "<" in cmd_lower or ">" in cmd_lower:
+        if "<" in cmd_norm or ">" in cmd_norm:
             logger.warning(f"[CMDFILTER] BLOCKED XML in command: {cmd_clean[:80]}")
             return False, "Commands must not contain XML tags."
 
@@ -107,29 +148,29 @@ class CommandFilter:
             logger.warning(f"[CMDFILTER] BLOCKED write-tier operational command: {cmd_clean[:80]}")
             return False, "Write-tier operational command is blocked in read-only mode."
 
-        if cmd_lower in cls.ALLOWED_EXACT:
+        if cmd_norm in cls.ALLOWED_EXACT:
             return True, "Allowed (exact match)"
 
         for pattern in cls.BLOCKED_PATTERNS:
-            if re.search(pattern, cmd_lower):
+            if re.search(pattern, cmd_norm):
                 logger.warning(f"[CMDFILTER] BLOCKED: {cmd_clean[:80]} (matched: {pattern})")
                 return False, f"Command contains blocked pattern: {pattern}"
 
-        if cmd_lower.startswith("ping "):
-            cnt_m = re.search(r"\bcount\s+(\S+)", cmd_lower)
-            if cnt_m:
-                cnt_val = cnt_m.group(1).strip("'\"")
-                if not cnt_val.isdigit() or not (1 <= int(cnt_val) <= 20):
-                    return False, "Ping count must be an integer between 1 and 20."
-            size_m = re.search(r"\bsize\s+(\S+)", cmd_lower)
-            if size_m:
-                size_val = size_m.group(1).strip("'\"")
-                if not size_val.isdigit() or not (1 <= int(size_val) <= 1500):
-                    return False, "Ping size must be an integer between 1 and 1500."
+        if cmd_norm.startswith("ping "):
+            for param, lo, hi, req in (("count", 1, 20, True), ("size", 1, 1500, False), ("interval", 1, 10, False)):
+                ok, reason = cls._validate_int_param(cmd_norm, param, lo, hi, required=req)
+                if not ok:
+                    return False, reason
+
+        if cmd_norm.startswith("traceroute "):
+            for param, lo, hi in (("max-ttl", 1, 30), ("count", 1, 5)):
+                ok, reason = cls._validate_int_param(cmd_norm, param, lo, hi, required=False)
+                if not ok:
+                    return False, reason
 
         for prefix in cls.ALLOWED_PREFIXES:
-            if cmd_lower.startswith(prefix):
+            if cmd_norm.startswith(prefix):
                 return True, "Allowed"
 
         logger.warning(f"[CMDFILTER] DENIED (not in allowlist): {cmd_clean[:80]}")
-        return False, "Command prefix not in allowlist (must start with 'show', 'test', etc.)"
+        return False, "Command prefix not in allowlist (must start with allowed read-only verb)"

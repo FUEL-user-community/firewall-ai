@@ -74,6 +74,7 @@ class _GenaiV2CompatChat:
         thinking_level: str = "HIGH",
         timeout_ms: Optional[int] = None,
         temperature: Optional[float] = None,
+        max_output_tokens: int = 16384,
     ):
         self._client = client
         self._types = genai_types
@@ -85,7 +86,7 @@ class _GenaiV2CompatChat:
         self._thinking_level = norm_level if norm_level in ("LOW", "MEDIUM", "HIGH", "XHIGH") else "HIGH"
         self._timeout_ms = timeout_ms
         self._temperature = temperature
-        self.history: List[Any] = []
+        self._max_output_tokens = int(max_output_tokens)
         self._chat = self._client.chats.create(
             model=self._model_name,
             config=self._build_config(),
@@ -100,11 +101,30 @@ class _GenaiV2CompatChat:
             if isinstance(item, dict) and item.get("category") and item.get("threshold")
         ]
 
+    def _build_thinking_config(self) -> Any:
+        model_low = (self._model_name or "").lower()
+        if any(tag in model_low for tag in ("gemini-3", "gemini-4")):
+            level = self._thinking_level
+            thinking_enum = getattr(self._types, "ThinkingLevel", None)
+            members = getattr(thinking_enum, "__members__", ()) if thinking_enum is not None else ()
+            if members and level not in members:
+                level = "HIGH" if "HIGH" in members else next(iter(members))
+            return self._types.ThinkingConfig(include_thoughts=True, thinking_level=level)
+        if "gemini-2.5" in model_low:
+            budgets = {"LOW": 1024, "MEDIUM": 8192, "HIGH": 24576, "XHIGH": 24576}
+            return self._types.ThinkingConfig(
+                include_thoughts=True,
+                thinking_budget=budgets.get(self._thinking_level, 8192),
+            )
+        if "thinking" in model_low:
+            return self._types.ThinkingConfig(include_thoughts=True)
+        return None
+
     def _build_config(self, disable_tools: bool = False) -> Any:
         kw: Dict[str, Any] = {
             "system_instruction": self._system_instruction,
             "automatic_function_calling": self._types.AutomaticFunctionCallingConfig(disable=True),
-            "max_output_tokens": 16384,
+            "max_output_tokens": self._max_output_tokens,
         }
         if self._temperature is not None:
             kw["temperature"] = float(self._temperature)
@@ -118,13 +138,9 @@ class _GenaiV2CompatChat:
                 )
         if self._safety:
             kw["safety_settings"] = self._safety
-        if any(tag in self._model_name.lower() for tag in ("gemini-3", "gemini-4")):
-            kw["thinking_config"] = self._types.ThinkingConfig(
-                include_thoughts=True,
-                thinking_level=self._thinking_level,
-            )
-        else:
-            kw["thinking_config"] = self._types.ThinkingConfig(include_thoughts=True)
+        thinking_cfg = self._build_thinking_config()
+        if thinking_cfg is not None:
+            kw["thinking_config"] = thinking_cfg
         return self._types.GenerateContentConfig(**kw)
 
     def _convert_outbound_item(self, item: Any) -> Any:
@@ -142,16 +158,13 @@ class _GenaiV2CompatChat:
     def send_message(self, payload: Any, disable_tools: bool = False) -> _GenaiV2ResponseView:
         items = payload if isinstance(payload, (list, tuple)) else [payload]
         v2_parts = [self._convert_outbound_item(x) for x in items]
-        self.history.extend(items)
 
         raw_resp = (
             self._chat.send_message(v2_parts, config=self._build_config(disable_tools=True))
             if disable_tools
             else self._chat.send_message(v2_parts)
         )
-        wrapped = _GenaiV2ResponseView(raw_resp)
-        self.history.extend(wrapped.parts)
-        return wrapped
+        return _GenaiV2ResponseView(raw_resp)
 
 
 class _GenaiV2CompatModel:
@@ -180,6 +193,7 @@ class _GenaiV2CompatModel:
         thinking_level: str = "HIGH",
         timeout_ms: Optional[int] = None,
         temperature: Optional[float] = None,
+        max_output_tokens: int = 16384,
     ) -> _GenaiV2CompatChat:
         return _GenaiV2CompatChat(
             client=self._client,
@@ -191,4 +205,5 @@ class _GenaiV2CompatModel:
             thinking_level=thinking_level,
             timeout_ms=timeout_ms,
             temperature=temperature,
+            max_output_tokens=max_output_tokens,
         )

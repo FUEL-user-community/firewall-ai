@@ -15,9 +15,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from xml.sax.saxutils import escape
 
-from panos.errors import PanDeviceError
+from panos.errors import PanDeviceError, PanURLError
 from panos.firewall import Firewall
-import urllib3
 import yaml
 
 __all__ = [
@@ -27,6 +26,7 @@ __all__ = [
     "normalize_fingerprint",
     "get_peer_certificate_fingerprint",
     "normalize_panos_op_cli",
+    "resolve_verify_ssl",
 ]
 
 logger = logging.getLogger(__name__)
@@ -35,25 +35,30 @@ _BASE_DIR = Path(__file__).resolve().parent.parent.parent
 _DEFAULT_REGISTRY_PATH = _BASE_DIR / "config" / "devices.yaml"
 
 
-def _resolve_verify_ssl() -> bool:
+def resolve_verify_ssl() -> bool:
+    """Return True unless TLS verification was explicitly disabled via env flags."""
     env_ssl = os.getenv("PANOS_VERIFY_SSL", os.getenv("PANOS_SSL_VERIFY", "true")).strip().lower()
     return env_ssl not in ("false", "0", "no", "off")
+
+
+_resolve_verify_ssl = resolve_verify_ssl
 
 
 if not _resolve_verify_ssl():
     logger.warning(
         "[CLIENT] SSL verification DISABLED (PANOS_VERIFY_SSL=false) — use only for lab self-signed certs."
     )
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
 def normalize_fingerprint(fp: Optional[str]) -> str:
-    """Normalize a SHA-256 certificate fingerprint to 64 uppercase hex characters."""
+    """Normalize a SHA-256 certificate fingerprint to 64 uppercase hex chars, or `""` if invalid."""
     if not fp or not isinstance(fp, str):
         return ""
-    clean = re.sub(r"^(sha256|sha-256):?", "", fp.strip(), flags=re.IGNORECASE)
-    clean = re.sub(r"[^0-9a-fA-F]", "", clean)
-    return clean.upper()
+    body = re.sub(r"^(?:sha-?256):?", "", fp.strip(), flags=re.IGNORECASE).strip()
+    if not body or not re.fullmatch(r"[0-9a-fA-F:\s-]+", body):
+        return ""
+    clean = re.sub(r"[:\s-]+", "", body).upper()
+    return clean if len(clean) == 64 else ""
 
 
 def get_peer_certificate_fingerprint(hostname: str, port: int = 443, timeout: float = 3.0) -> Optional[str]:
@@ -206,6 +211,9 @@ _FILTER_SCALAR_PARENTS = frozenset({
     "source-user",
     "egress-interface",
     "ingress-interface",
+    "to-interface",
+    "from-interface",
+    "vsys",
 })
 
 
@@ -248,8 +256,6 @@ def normalize_panos_op_cli(cli_cmd: str) -> str:
         return clean
 
     low_exact = re.sub(r"\s+", " ", clean.lower())
-    if low_exact == "show arp all":
-        return "<show><arp><entry name='all'/></arp></show>"
     if low_exact == "show mac all":
         return "<show><mac>all</mac></show>"
     if low_exact == "show interface all":
@@ -263,17 +269,25 @@ def normalize_panos_op_cli(cli_cmd: str) -> str:
     if low_exact == "show user user-id-agent state all":
         return 'show user user-id-agent state "all"'
 
+    arp_m = re.fullmatch(r"show\s+arp\s+(\S+)", clean, re.IGNORECASE)
+    if arp_m:
+        arp_target = arp_m.group(1).strip('"\'')
+        arp_safe = arp_target.replace("&", "&amp;").replace("<", "&lt;").replace("'", "&apos;")
+        return f"<show><arp><entry name='{arp_safe}'/></arp></show>"
+
     tokens = _tokenize_preserving_quotes(clean)
     if not tokens:
         return clean
 
-    if len(tokens) == 2 and tokens[0].lower() in ("ping", "traceroute"):
+    is_ping_cmd = tokens[0].lower() in ("ping", "traceroute")
+    has_host_kw = any(t.lower() == "host" for t in tokens[1:])
+    if len(tokens) == 2 and is_ping_cmd:
         t1 = tokens[1].strip('"')
         if t1.lower() not in ("host", "source", "count", "size", "ttl", "tos", "interval"):
             return f'{tokens[0]} host "{t1}"'
 
     out: List[str] = []
-    in_filter = False
+    in_filter = len(tokens) >= 2 and tokens[0].lower() == "test" and tokens[1].lower().endswith("-policy-match")
     prev_was_quoted = False
 
     for idx, tok in enumerate(tokens):
@@ -291,15 +305,27 @@ def normalize_panos_op_cli(cli_cmd: str) -> str:
             prev_was_quoted = False
             continue
 
+        prev_low = tokens[idx - 1].lower()
+        prev2_low = tokens[idx - 2].lower() if idx >= 2 else ""
+
+        if (
+            is_ping_cmd
+            and not has_host_kw
+            and idx == len(tokens) - 1
+            and prev_low not in _SCALAR_VALUE_PARENTS
+            and low_tok not in ("host", "source", "count", "size", "ttl", "tos", "interval", "pattern")
+        ):
+            out.extend(["host", f'"{tok}"'])
+            prev_was_quoted = True
+            continue
+
         should_quote = False
         if not prev_was_quoted:
-            prev_low = tokens[idx - 1].lower()
-            prev2_low = tokens[idx - 2].lower() if idx >= 2 else ""
             if tok[0].isdigit() or any(ch in tok for ch in "/:.@\\="):
                 should_quote = True
             elif prev_low in _SCALAR_VALUE_PARENTS:
                 should_quote = True
-            elif prev_low == "interface":
+            elif prev_low == "interface" and prev2_low != "high-availability":
                 should_quote = True
             elif prev_low == "name" and prev2_low in ("group", "application", "profile", "rule", "vsys-name"):
                 should_quote = True
@@ -316,6 +342,16 @@ def normalize_panos_op_cli(cli_cmd: str) -> str:
             prev_was_quoted = False
 
     return " ".join(out)
+
+
+def _extract_xapi_xml(xapi: Any) -> Any:
+    """Return full `<response>` root XML when supported (`xml_root()`), else `xml_result()`."""
+    xml_root_fn = getattr(xapi, "xml_root", None)
+    if callable(xml_root_fn):
+        doc = xml_root_fn()
+        if doc:
+            return doc
+    return xapi.xml_result()
 
 
 class PanOSClient:
@@ -347,6 +383,8 @@ class PanOSClient:
         self.port = port_int
         self.vsys = str(vsys or "vsys1").strip() or "vsys1"
         self._io_lock = threading.RLock()
+        self._ssl_context: Optional[ssl.SSLContext] = None
+        self._fp_pinned = False
 
         try:
             fw_kwargs: Dict[str, Any] = {"hostname": hostname, "api_key": api_key}
@@ -357,7 +395,7 @@ class PanOSClient:
             self.fw = Firewall(**fw_kwargs)
             self._configure_ssl()
             vr_info = f", vr='{self.virtual_router}'" if self.virtual_router else ""
-            fp_info = ", fp_pin=True" if self.ssl_fingerprint else ""
+            fp_info = ", fp_pin=True" if self._fp_pinned else ""
             port_info = f":{self.port}" if self.port != 443 else ""
             vsys_info = f", vsys={self.vsys}" if self.vsys != "vsys1" else ""
             logger.info(
@@ -373,16 +411,25 @@ class PanOSClient:
         if not hasattr(self.fw, "xapi") or self.fw.xapi is None:
             return
 
+        self._fp_pinned = False
         raw_fps = self.ssl_fingerprint
-        if not raw_fps:
+        if raw_fps is None:
             normalized_name = self.device_name.upper().replace("-", "_").replace(".", "_")
             raw_fps = os.getenv(f"PANOS_SSL_FINGERPRINT_{normalized_name}") or os.getenv("PANOS_SSL_FINGERPRINT")
 
         allowed_fps: List[str] = []
-        if raw_fps:
-            if isinstance(raw_fps, str):
-                raw_fps = [f.strip() for f in raw_fps.split(",") if f.strip()]
-            allowed_fps = [normalize_fingerprint(f) for f in raw_fps if normalize_fingerprint(f)]
+        if raw_fps is not None:
+            raw_list = [f.strip() for f in raw_fps.split(",")] if isinstance(raw_fps, str) else list(raw_fps)
+            raw_list = [str(f).strip() for f in raw_list if str(f).strip()]
+            if not raw_list:
+                raise ValueError(f"Empty ssl_fingerprint configured for '{self.device_name}'.")
+            for item in raw_list:
+                norm = normalize_fingerprint(item)
+                if not norm:
+                    raise ValueError(
+                        f"Invalid SHA-256 ssl_fingerprint for '{self.device_name}': {item!r} (expected 64 hex chars)."
+                    )
+                allowed_fps.append(norm)
 
         if allowed_fps:
             actual_fp = get_peer_certificate_fingerprint(self.hostname, port=self.port)
@@ -405,7 +452,9 @@ class PanOSClient:
 
             formatted_actual = ":".join(actual_fp[i : i + 2] for i in range(0, len(actual_fp), 2))
             logger.info(f"[PanOSClient] Verified SSL fingerprint for '{self.device_name}': SHA256:{formatted_actual}")
-            self.fw.xapi.ssl_context = _PinnedFingerprintSSLContext(allowed_fps, self.device_name)
+            self._ssl_context = _PinnedFingerprintSSLContext(allowed_fps, self.device_name)
+            self._fp_pinned = True
+            self.fw.xapi.ssl_context = self._ssl_context
             return
 
         if self.verify_ssl:
@@ -413,12 +462,12 @@ class PanOSClient:
             if cert_path:
                 if not os.path.isfile(cert_path):
                     raise ValueError(f"PANOS_SSL_CERT_PATH '{cert_path}' does not exist.")
-                self.fw.xapi.ssl_context = ssl.create_default_context(cafile=cert_path)
+                self._ssl_context = ssl.create_default_context(cafile=cert_path)
             else:
-                self.fw.xapi.ssl_context = ssl.create_default_context()
+                self._ssl_context = ssl.create_default_context()
         else:
-            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-            self.fw.xapi.ssl_context = ssl._create_unverified_context()
+            self._ssl_context = ssl._create_unverified_context()
+        self.fw.xapi.ssl_context = self._ssl_context
 
     def _apply_timeout(self, timeout: Optional[int]) -> None:
         if timeout and timeout > 0:
@@ -429,14 +478,20 @@ class PanOSClient:
             except Exception as exc:
                 logger.debug(f"[PanOSClient] Could not set timeout: {exc}")
 
+    def _ensure_ssl_context(self) -> None:
+        """Fail closed if no verified TLS context is bound before issuing an XML-API call."""
+        if self._ssl_context is None:
+            raise RuntimeError(f"[{self.device_name}] Refusing XML-API call without configured TLS context.")
+        if getattr(self.fw.xapi, "ssl_context", None) is not self._ssl_context:
+            self.fw.xapi.ssl_context = self._ssl_context
+
     def _reset_fw_transport(self) -> None:
-        """Reset cached HTTP keep-alive handles so stale mgmtsrvr sockets reconnect cleanly."""
-        try:
-            if hasattr(self.fw, "_xapi_private"):
-                self.fw._xapi_private = None
-            self._configure_ssl()
-        except Exception as exc:
-            logger.debug(f"[{self.device_name}] Transport reset warning: {exc}")
+        """Atomically replace `xapi` with our verified TLS context intact so stale keep-alives cannot fail open."""
+        if self._ssl_context is None:
+            raise RuntimeError(f"[{self.device_name}] Cannot reset transport without configured TLS context.")
+        new_xapi = self.fw.generate_xapi()
+        new_xapi.ssl_context = self._ssl_context
+        self.fw._xapi_private = new_xapi
 
     def _run_read_with_retry(
         self,
@@ -447,22 +502,32 @@ class PanOSClient:
     ) -> Tuple[int, str]:
         """Run a read-only XML-API call under `_io_lock`, retrying once on dropped keep-alive sockets."""
         with self._io_lock:
+            self._ensure_ssl_context()
             self._apply_timeout(timeout)
             for attempt in range(2):
                 try:
                     return 200, _normalize_xml_response(fn())
-                except PanDeviceError as exc:
-                    if catch_pandevice_400:
-                        logger.warning(f"[{self.device_name}] PAN-OS {op_label} error: {exc}")
-                        return 400, _format_error_xml(exc)
-                    logger.error(f"[{self.device_name}] {op_label} failed: {exc}", exc_info=True)
-                    return 500, _format_error_xml(exc)
                 except Exception as exc:
-                    if attempt == 0 and _is_stale_keepalive_error(exc):
+                    retryable = (
+                        attempt == 0
+                        and (isinstance(exc, PanURLError) or not isinstance(exc, PanDeviceError))
+                        and _is_stale_keepalive_error(exc)
+                    )
+                    if retryable:
                         logger.warning(f"[{self.device_name}] Stale keep-alive socket on {op_label}; retrying once.")
-                        self._reset_fw_transport()
-                        self._apply_timeout(timeout)
+                        try:
+                            self._reset_fw_transport()
+                            self._apply_timeout(timeout)
+                        except Exception as reset_exc:
+                            logger.error(f"[{self.device_name}] Transport reset failed (fail-closed): {reset_exc}")
+                            return 500, _format_error_xml(reset_exc)
                         continue
+                    if isinstance(exc, PanDeviceError):
+                        if catch_pandevice_400 and not isinstance(exc, PanURLError):
+                            logger.warning(f"[{self.device_name}] PAN-OS {op_label} error: {exc}")
+                            return 400, _format_error_xml(exc)
+                        logger.error(f"[{self.device_name}] {op_label} failed: {exc}", exc_info=True)
+                        return 500, _format_error_xml(exc)
                     logger.error(f"[{self.device_name}] {op_label} failed: {exc}", exc_info=True)
                     return 500, _format_error_xml(exc)
         return 500, _format_error_xml("Unexpected retry exhaustion")
@@ -487,7 +552,7 @@ class PanOSClient:
 
         def _run_log():
             self.fw.xapi.log(log_type=clean_log_type, nlogs=nlogs, skip=0, filter=query or "", timeout=timeout)
-            return self.fw.xapi.xml_result()
+            return _extract_xapi_xml(self.fw.xapi)
 
         return self._run_read_with_retry(f"execute_log({log_type})", timeout, _run_log)
 
@@ -500,8 +565,11 @@ class PanOSClient:
         clean_type = (report_type or "predefined").strip().lower()
 
         def _run_report():
-            self.fw.xapi.report(reporttype=clean_type, reportname=clean_name, timeout=timeout)
-            return self.fw.xapi.xml_result()
+            rep_kw: Dict[str, Any] = {"reporttype": clean_type, "reportname": clean_name, "timeout": timeout}
+            if clean_type == "custom" or self.vsys != "vsys1":
+                rep_kw["vsys"] = self.vsys
+            self.fw.xapi.report(**rep_kw)
+            return _extract_xapi_xml(self.fw.xapi)
 
         return self._run_read_with_retry(
             f"execute_report({report_name})",
@@ -519,7 +587,7 @@ class PanOSClient:
 
         def _run_get():
             self.fw.xapi.get(xpath=clean_xpath)
-            return self.fw.xapi.xml_result()
+            return _extract_xapi_xml(self.fw.xapi)
 
         return self._run_read_with_retry("execute_get", timeout, _run_get, catch_pandevice_400=True)
 
@@ -532,7 +600,7 @@ class PanOSClient:
 
         def _run_show():
             self.fw.xapi.show(xpath=clean_xpath)
-            return self.fw.xapi.xml_result()
+            return _extract_xapi_xml(self.fw.xapi)
 
         return self._run_read_with_retry("execute_show", timeout, _run_show, catch_pandevice_400=True)
 
@@ -561,11 +629,15 @@ class PanOSClientPool:
         return cls._instance
 
     def _load_registry(self) -> dict:
-        """Load device inventory from explicit path, CWD `config/devices.yaml`, or package config."""
-        paths = []
-        if self._registry_path:
-            paths.append(Path(self._registry_path))
-        paths.extend([Path.cwd() / "config" / "devices.yaml", _DEFAULT_REGISTRY_PATH])
+        """Load device inventory from explicit `registry_path`, `NEO_DEVICES_CONFIG`, or package config."""
+        if self._registry_path is not None:
+            explicit = Path(self._registry_path)
+            if not explicit.exists():
+                raise FileNotFoundError(f"Device registry not found at explicit path: {explicit}")
+            paths = [explicit]
+        else:
+            env_cfg = (os.getenv("NEO_DEVICES_CONFIG") or "").strip()
+            paths = [Path(env_cfg).expanduser()] if env_cfg else [_DEFAULT_REGISTRY_PATH]
 
         for path in paths:
             if path.exists():

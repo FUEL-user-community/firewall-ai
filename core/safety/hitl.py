@@ -6,11 +6,12 @@ unbounded `show session all` dumps when active session count exceeds 2,000.
 """
 
 import logging
+import re
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -25,18 +26,31 @@ __all__ = [
 ]
 
 
+_CTRL_AND_BIDI_RE = re.compile(
+    r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()/*+][A-Za-z0-9]|\x1b[@-Z\\-_]"
+    r"|[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def _sanitize_prompt_field(val: object, limit: int = 160) -> str:
+    clean = " ".join(_CTRL_AND_BIDI_RE.sub(" ", str(val)).split())
+    return clean[:limit] + ("..." if len(clean) > limit else "")
+
+
 @dataclass
 class ApprovalRequest:
     tool_name: str
     tool_args: dict
     user_id: str = "ssh-operator"
     trace_id: str = "cli"
-    timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
+    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     @property
     def summary(self) -> str:
-        args_str = ", ".join(f"{k}={v}" for k, v in self.tool_args.items())
-        return f"{self.tool_name}({args_str})"
+        args_str = ", ".join(
+            f"{_sanitize_prompt_field(k, 40)}={_sanitize_prompt_field(v)}" for k, v in (self.tool_args or {}).items()
+        )
+        return f"{_sanitize_prompt_field(self.tool_name, 64)}({args_str})"
 
 
 @dataclass
@@ -54,7 +68,7 @@ class TerminalHITLProvider:
         self._prompt_fn = prompt_fn
 
     def request_approval(self, request: ApprovalRequest) -> ApprovalResult:
-        t0 = time.time()
+        t0 = time.monotonic()
         approved = False
         reason = "Operator rejected at terminal prompt"
         try:
@@ -68,8 +82,12 @@ class TerminalHITLProvider:
         except (EOFError, KeyboardInterrupt):
             approved = False
             reason = "Interrupted at terminal prompt (fail-closed)"
+        except Exception as exc:
+            logger.warning(f"[HITL] Approval gate failed closed: {type(exc).__name__}: {exc}")
+            approved = False
+            reason = f"Approval gate error (fail-closed: {type(exc).__name__})"
 
-        latency_ms = int((time.time() - t0) * 1000)
+        latency_ms = int((time.monotonic() - t0) * 1000)
         if approved:
             return ApprovalResult(
                 approved=True,
@@ -79,7 +97,7 @@ class TerminalHITLProvider:
             )
         return ApprovalResult(
             approved=False,
-            approver_id="terminal-operator",
+            approver_id="terminal-operator" if callable(self._prompt_fn) or (sys.stdin is not None and sys.stdin.isatty()) else "",
             reason=reason,
             latency_ms=latency_ms,
         )

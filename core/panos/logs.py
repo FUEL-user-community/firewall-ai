@@ -11,7 +11,7 @@ import re
 import xml.etree.ElementTree as ET
 from typing import Optional
 
-from core.panos.client import PanOSClientPool
+from core.panos.client import PanOSClientPool, extract_panos_xml_error
 from core.safety.hitl import confirm_unbounded_session_dump
 from core.utils.xml_to_yaml import ToxicXmlSanitizer
 
@@ -29,9 +29,8 @@ def execute_log_query(
     target_device: Optional[str] = None,
 ) -> str:
     """Query the PAN-OS log database (`traffic`, `threat`, `system`, `config`, `url`, `wildfire`, `data`, `hipmatch`)."""
-    client = _get_pool().get_client(target_device)
-
     try:
+        client = _get_pool().get_client(target_device)
         clean_log_type = (log_type or "traffic").strip().lower()
         eff_filter = (filter_query or "").strip()
         if eff_filter.lower() in ("direction equal backward", "direction equal forward"):
@@ -43,6 +42,9 @@ def execute_log_query(
 
         status, result = client.execute_log(log_type=clean_log_type, query=eff_filter, nlogs=n_rows)
         if status == 200:
+            xml_err = extract_panos_xml_error(result)
+            if xml_err:
+                return f"Log Query Failed: {xml_err}"
             return ToxicXmlSanitizer().convert_string(result)
         return f"Log Query Failed: {result[:200]}"
     except Exception as exc:
@@ -50,13 +52,23 @@ def execute_log_query(
         return f"Log Query Logic Failed: {exc}"
 
 
-def execute_report_query(report_type: str, target_device: Optional[str] = None) -> str:
-    """Execute a predefined PAN-OS report query via XML-API."""
-    client = _get_pool().get_client(target_device)
-
+def execute_report_query(
+    report_type: str,
+    target_device: Optional[str] = None,
+    report_kind: str = "predefined",
+) -> str:
+    """Execute a predefined or custom PAN-OS report query via XML-API."""
     try:
-        status, result = client.execute_report(report_type)
+        client = _get_pool().get_client(target_device)
+        status, result = client.execute_report(report_type, report_type=report_kind)
+        if report_kind == "predefined" and (status != 200 or extract_panos_xml_error(result)):
+            st2, res2 = client.execute_report(report_type, report_type="custom")
+            if st2 == 200 and not extract_panos_xml_error(res2):
+                status, result = st2, res2
         if status == 200:
+            xml_err = extract_panos_xml_error(result)
+            if xml_err:
+                return f"Report Query Failed: {xml_err}"
             return ToxicXmlSanitizer().convert_string(result)
         return f"Report Query Failed: {result[:200]}"
     except Exception as exc:
@@ -77,7 +89,10 @@ def execute_report_discovery(target_device: Optional[str] = None) -> str:
         "spyware-infected-hosts",
     )
 
-    client = _get_pool().get_client(target_device)
+    try:
+        client = _get_pool().get_client(target_device)
+    except Exception as exc:
+        return f"Discovery Failed: {exc}"
     log_output = ["--- PREDEFINED REPORT DISCOVERY ---"]
 
     status, result = 500, ""
@@ -108,8 +123,9 @@ def execute_report_discovery(target_device: Optional[str] = None) -> str:
     try:
         st_cust, cust_xml = client.execute_get("/config/devices/entry/vsys/entry/reports", timeout=10)
         if st_cust == 200 and cust_xml:
-            c_root = ET.fromstring(cust_xml)
-            for entry in c_root.findall(".//reports/entry"):
+            c_root = ToxicXmlSanitizer()._parse_root(cust_xml)
+            cust_entries = c_root.findall("./entry") if c_root.tag == "reports" else c_root.findall(".//reports/entry")
+            for entry in cust_entries:
                 cname = (entry.get("name") or "").strip()
                 if cname:
                     log_output.append(f"[+] FOUND (custom): {cname}")
@@ -124,7 +140,10 @@ def execute_live_app_analytics(target_device: Optional[str] = None) -> str:
     Aggregate active sessions by App-ID (`show session all`).
     Probes `show session info` first and requires terminal HITL confirmation above 2,000 sessions.
     """
-    client = _get_pool().get_client(target_device)
+    try:
+        client = _get_pool().get_client(target_device)
+    except Exception as exc:
+        return f"Live Analytics Failed: {exc}"
 
     active_cnt = -1
     try:

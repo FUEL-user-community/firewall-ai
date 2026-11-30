@@ -15,6 +15,14 @@ build/
 dist/
 venv/
 env/
+.venv*/
+.pytest_cache/
+.ruff_cache/
+
+# Private Keys & Certs
+*.pem
+*.key
+*.p12
 
 # Logs & Temp
 *.log
@@ -23,6 +31,9 @@ env/
 *.db-wal
 *.sqlite
 temp_*
+
+# Exported Reports
+neo_report_*.md
 
 # Cached Firewall Config
 config/running_config.xml

@@ -1,13 +1,14 @@
 """
 Tool registry loader.
 
-Mounts all 13 native read-only PAN-OS tools plus every operational CLI wrapper/macro from
+Mounts all 14 native read-only PAN-OS tools plus every operational CLI wrapper/macro from
 `config/commands.yaml` flat on Turn 0 with explicit Python `inspect.Signature` bindings.
 """
 
 import inspect
 import logging
 import os
+import re
 import string
 from typing import Any, List, Optional
 
@@ -54,7 +55,11 @@ class ToolKeeper:
             return {}
         try:
             with open(self.registry_path, "r", encoding="utf-8") as f:
-                return yaml.safe_load(f) or {}
+                loaded = yaml.safe_load(f) or {}
+            if not isinstance(loaded, dict):
+                logger.error(f"[TOOLS] Invalid commands registry root type: {type(loaded).__name__}")
+                return {}
+            return loaded
         except Exception as exc:
             logger.error(f"[TOOLS] YAML Load Error: {exc}")
             return {}
@@ -77,17 +82,17 @@ class ToolKeeper:
     @staticmethod
     def _bind_explicit_signature(fn, tool_id: str, param_names: list[str], doc_text: str):
         """
-        Bind an explicit `inspect.Signature` (no `**kwargs`) so Gemini receives exact parameter
+        Bind an explicit keyword-only `inspect.Signature` so Gemini receives exact parameter
         declarations and `ToolExecutor.unsupported_args()` catches hallucinated filter arguments.
         """
         params = [
-            inspect.Parameter(p, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=str)
+            inspect.Parameter(p, inspect.Parameter.KEYWORD_ONLY, annotation=str)
             for p in param_names
         ]
         params.append(
             inspect.Parameter(
                 "target_device",
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
                 default=None,
                 annotation=Optional[str],
             )
@@ -102,56 +107,69 @@ class ToolKeeper:
         return fn
 
     def _create_function(self, tool_id: str, details: dict):
+        if not isinstance(details, dict):
+            return None
         cmd = details.get("cmd")
         cmd_list = details.get("commands")
         desc = details.get("description")
 
-        def _sanitize_kwargs(kw: dict) -> dict[str, str]:
+        def _sanitize_kwargs(kw: dict, required: list[str]) -> dict[str, str]:
+            missing = [p for p in required if p not in kw or kw[p] is None or not str(kw[p]).strip()]
+            if missing:
+                raise ValueError(f"Missing required argument(s): {', '.join(missing)}")
             clean: dict[str, str] = {}
             for k, v in kw.items():
                 val_str = str(v)
-                if any(c in val_str for c in '<>|&;`\'\"$\\{}'):
+                if k.lower() in ("url", "uri"):
+                    if "&&" in val_str or any(c.isspace() for c in val_str) or any(c in val_str for c in '<>|;`\'\"$\\{}'):
+                        raise ValueError(f"Invalid characters detected in argument '{k}'")
+                    val_str = val_str.replace("&", "%26")
+                elif any(c in val_str for c in '<>|&;`\'\"$\\{}'):
                     raise ValueError(f"Invalid characters detected in argument '{k}'")
                 clean[k] = val_str
             return clean
 
         if cmd_list and isinstance(cmd_list, list):
             param_names = self._extract_template_params(cmd_list)
+            frozen_cmds = tuple(str(c) for c in cmd_list if c)
 
-            def macro_func(target_device=None, frozen_list=cmd_list, **kwargs):
+            def macro_func(*, target_device=None, **kwargs):
                 try:
-                    safe_kwargs = _sanitize_kwargs(kwargs)
+                    safe_kwargs = _sanitize_kwargs(kwargs, param_names)
                 except ValueError as ve:
                     return f"Input Validation Error: {ve}"
                 results = []
-                for c in frozen_list:
+                for c in frozen_cmds:
                     try:
                         final_c = c.format(**safe_kwargs)
                         out = execute_operational_command(final_c, target_device=target_device)
-                        results.append(f"--- CMD: {final_c} ---\n{out}")
+                        safe_out = re.sub(r"(?m)^--- CMD:", "> --- CMD:", str(out or ""))
+                        results.append(f"--- CMD: {final_c} ---\n{safe_out}")
                     except Exception as exc:
                         results.append(f"--- CMD: {c} (FAILED) ---\nError: {exc}")
                 return "\n".join(results)
 
-            doc_str = str(desc or f"Execute PAN-OS macro: {', '.join(cmd_list)}")
+            doc_str = str(desc or f"Execute PAN-OS macro: {', '.join(frozen_cmds)}")
+            macro_func._is_macro = True
             return self._bind_explicit_signature(macro_func, tool_id, param_names, doc_str)
 
         if cmd:
             param_names = self._extract_template_params([cmd])
+            frozen_cmd = str(cmd)
 
-            def tool_func(target_device=None, **kwargs):
+            def tool_func(*, target_device=None, **kwargs):
                 try:
-                    safe_kwargs = _sanitize_kwargs(kwargs)
-                    final_cmd = cmd.format(**safe_kwargs)
+                    safe_kwargs = _sanitize_kwargs(kwargs, param_names)
+                    final_cmd = frozen_cmd.format(**safe_kwargs)
                     return execute_operational_command(final_cmd, target_device=target_device)
                 except ValueError as ve:
                     return f"Input Validation Error: {ve}"
                 except Exception as exc:
                     return f"Error: {exc}"
 
-            base_doc = str(desc or f"Execute PAN-OS command: {cmd}").strip()
-            if cmd and cmd not in base_doc:
-                base_doc = f"{base_doc} (CLI: {cmd})"
+            base_doc = str(desc or f"Execute PAN-OS command: {frozen_cmd}").strip()
+            if frozen_cmd and frozen_cmd not in base_doc:
+                base_doc = f"{base_doc} (CLI: {frozen_cmd})"
             return self._bind_explicit_signature(tool_func, tool_id, param_names, base_doc)
 
         return None
@@ -178,12 +196,18 @@ class ToolKeeper:
             execute_log_query,
         ]
 
+        seen_names = {t.__name__ for t in tools}
         for tool_id, details in self.commands.items():
             if not isinstance(details, dict):
                 continue
-            func = self._create_function(tool_id, details)
+            tid = str(tool_id or "").strip()
+            if not tid.isidentifier() or tid in seen_names:
+                logger.warning(f"[TOOLS] Skipping invalid or duplicate YAML tool '{tool_id}'.")
+                continue
+            func = self._create_function(tid, details)
             if func is not None:
                 tools.append(func)
+                seen_names.add(tid)
 
         self._tools_cache = tools
         logger.info(f"[TOOLS] Mounted flat read-only catalog: {len(tools)} tools.")

@@ -90,6 +90,15 @@ def _normalize_xpath_for_match(xpath: str) -> str:
     return re.sub(r"/vsys/entry\[@name=['\"][A-Za-z0-9_.-]{1,31}['\"]\](?=/|$)", "/vsys/entry", norm)
 
 
+_SAFE_NAME_PRED_RE = re.compile(r"\[@name=(?:'[^'\"\[\]/|]*'|\"[^'\"\[\]/|]*\")\]")
+
+
+def _iter_tag(root: ET.Element, tag: str):
+    if root.tag == tag:
+        yield root
+    yield from root.findall(f".//{tag}")
+
+
 def _validate_xpath(xpath: str) -> Tuple[bool, str]:
     """Ensure `xpath` is absolute, allowlisted, and excludes credential/certificate subtrees."""
     if not xpath or not isinstance(xpath, str):
@@ -102,13 +111,14 @@ def _validate_xpath(xpath: str) -> Tuple[bool, str]:
     if ".." in clean_xpath or "::" in clean_xpath or "|" in clean_xpath:
         return False, "XPath must not contain parent traversal ('..'), axes ('::'), or union ('|') operators."
 
-    lower_xpath = clean_xpath.lower()
+    structural = _SAFE_NAME_PRED_RE.sub("", clean_xpath).lower()
+    segments = {seg for seg in structural.split("/") if seg}
     for kw in DISALLOWED_XPATH_KEYWORDS:
-        if kw in lower_xpath:
+        if ("/" in kw and kw in structural) or ("/" not in kw and (kw in segments or ("[" in structural and kw in structural))):
             return False, f"XPath contains disallowed sensitive branch or keyword '{kw}'."
 
     norm_for_prefix = _normalize_xpath_for_match(clean_xpath)
-    if not any(norm_for_prefix.startswith(prefix) for prefix in SAFE_XPATH_PREFIXES):
+    if not any(norm_for_prefix == p or norm_for_prefix.startswith((p + "/", p + "[")) for p in SAFE_XPATH_PREFIXES):
         return False, f"XPath '{clean_xpath}' is not in the safe configuration allowlist."
 
     if clean_xpath.startswith("/config/predefined/") and "@name=" not in clean_xpath:
@@ -121,10 +131,25 @@ def _validate_xpath(xpath: str) -> Tuple[bool, str]:
     return True, clean_xpath
 
 
+def _is_absent_config(xml_text: str) -> bool:
+    """Return True when PAN-OS reports an absent optional config branch (`No such node` / `code='7'` / empty)."""
+    if not xml_text or not xml_text.strip():
+        return True
+    err = (extract_panos_xml_error(xml_text) or "").lower()
+    if any(tok in err for tok in ("no such node", "object doesn't exist", "object does not exist")):
+        return True
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return False
+    if root.attrib.get("code") == "7":
+        return True
+    res = root if root.tag == "result" else root.find("./result")
+    return res is not None and len(res) == 0 and not (res.text or "").strip()
+
+
 def _is_no_such_node(xml_text: str) -> bool:
-    """Return True strictly when PAN-OS reports an absent optional config branch (`No such node`)."""
-    err = extract_panos_xml_error(xml_text or "")
-    return bool(err and "no such node" in err.lower())
+    return _is_absent_config(xml_text)
 
 
 def _fetch_config_xml(client, xpath: str, scope: str) -> Tuple[int, str]:
@@ -190,12 +215,14 @@ def _build_sibling_config_context(
             mgt_ip: Optional[ipaddress.IPv4Address] = None
             mgt_net: Optional[ipaddress.IPv4Network] = None
             sys_root = ET.fromstring(primary_xml)
-            ip_el = sys_root.find(".//system/ip-address")
-            mask_el = sys_root.find(".//system/netmask")
-            if ip_el is not None and ip_el.text:
-                mgt_ip = ipaddress.IPv4Address(ip_el.text.strip())
-                mask_txt = mask_el.text.strip() if (mask_el is not None and mask_el.text) else "255.255.255.0"
-                mgt_net = ipaddress.IPv4Network(f"{mgt_ip}/{mask_txt}", strict=False)
+            for sys_node in _iter_tag(sys_root, "system"):
+                ip_el = sys_node.find("./ip-address")
+                mask_el = sys_node.find("./netmask")
+                if ip_el is not None and ip_el.text:
+                    mgt_ip = ipaddress.IPv4Address(ip_el.text.strip())
+                    mask_txt = mask_el.text.strip() if (mask_el is not None and mask_el.text) else "255.255.255.0"
+                    mgt_net = ipaddress.IPv4Network(f"{mgt_ip}/{mask_txt}", strict=False)
+                    break
 
             st, eth_xml = _fetch_config_xml(client, eth_xpath, scope)
             if st == 200 and eth_xml and eth_xml != primary_xml:
@@ -220,13 +247,14 @@ def _build_sibling_config_context(
                             pass
                         dp_lines.append(f"#   {label}: {cidr}{overlap_note}")
 
-                for entry in eth_root.findall(".//ethernet/entry"):
-                    ifname = entry.attrib.get("name", "")
-                    if not ifname:
-                        continue
-                    _append_dp_cidrs(ifname, entry.findall("./layer3/ip/entry"))
-                    for sub_entry in entry.findall("./layer3/units/entry"):
-                        _append_dp_cidrs(sub_entry.attrib.get("name", ""), sub_entry.findall("./ip/entry"))
+                for eth_node in _iter_tag(eth_root, "ethernet"):
+                    for entry in eth_node.findall("./entry"):
+                        ifname = entry.attrib.get("name", "")
+                        if not ifname:
+                            continue
+                        _append_dp_cidrs(ifname, entry.findall("./layer3/ip/entry"))
+                        for sub_entry in entry.findall("./layer3/units/entry"):
+                            _append_dp_cidrs(sub_entry.attrib.get("name", ""), sub_entry.findall("./ip/entry"))
 
                 if dp_lines:
                     blocks.append(
@@ -293,20 +321,17 @@ def get_live_config(
         logger.info(f"Fetching config ({query_scope}) for xpath: {clean_xpath} on {target_device or 'default'}")
 
         status_code, result = _fetch_config_xml(client, clean_xpath, query_scope)
-        if query_scope == "running" and _is_no_such_node(result):
+        xml_err = extract_panos_xml_error(result)
+        if _is_absent_config(result):
             sanitizer = ToxicXmlSanitizer()
             sibling_ctx = _build_sibling_config_context(client, clean_xpath, "", sanitizer, scope=query_scope)
             return (
                 f"# config_scope: {query_scope}\n"
-                f"# Configuration branch '{clean_xpath}' is empty (node absent in running config).\n"
+                f"# Configuration branch '{clean_xpath}' is empty (not configured on device).\n"
                 f"absent: true{sibling_ctx}"
             )
         if status_code != 200:
             return f"ERROR: [get_live_config] Failed to retrieve configuration at '{clean_xpath}': HTTP {status_code}"
-        if not result:
-            return f"# config_scope: {query_scope}\n# Configuration branch '{clean_xpath}' is empty (not configured on device).\nabsent: true"
-
-        xml_err = extract_panos_xml_error(result)
         if xml_err:
             return f"ERROR: [get_live_config] PAN-OS error at '{clean_xpath}': {xml_err}"
 
