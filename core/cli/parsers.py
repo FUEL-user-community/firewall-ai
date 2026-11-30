@@ -346,9 +346,25 @@ def _extract_compact_self_trap(reasoning_list: List[Dict[str, Any]]) -> str:
     return ""
 
 
+_SIGNAL_BADGE_MAP = {
+    "[CRIT]": f"{C_BOLD}{C_RED}[CRIT]{C_RESET}",
+    "[WARN]": f"{C_YELLOW}[WARN]{C_RESET}",
+    "[INFO]": f"{C_DIM}[INFO]{C_RESET}",
+    "⚠": f"{C_YELLOW}⚠{C_RESET}",
+    "≠": f"{C_RED}≠{C_RESET}",
+}
+_SIGNAL_BADGE_RE = re.compile(r"\[CRIT\]|\[WARN\]|\[INFO\]|[⚠≠]")
+
+
 def _format_inline_md(line: str) -> str:
-    fmt_line = re.sub(r"\*\*([^*\n]+)\*\*", rf"{C_BOLD}\1{C_RESET}", line)
-    return re.sub(r"`([^`\n]+)`", rf"{C_CYAN}\1{C_RESET}", fmt_line)
+    # Split around inline code spans so badges inside backticks remain pure cyan without nested resets.
+    chunks = re.split(r"(`[^`\n]+`)", line)
+    for i in range(0, len(chunks), 2):
+        seg = _SIGNAL_BADGE_RE.sub(lambda m: _SIGNAL_BADGE_MAP[m.group(0)], chunks[i])
+        chunks[i] = re.sub(r"\*\*([^*\n]+)\*\*", rf"{C_BOLD}\1{C_RESET}", seg)
+    for i in range(1, len(chunks), 2):
+        chunks[i] = f"{C_CYAN}{chunks[i][1:-1]}{C_RESET}"
+    return "".join(chunks)
 
 
 def _split_md_table_row(line: str) -> Optional[List[str]]:
@@ -437,7 +453,10 @@ def render_markdown_ansi(text: str) -> str:
         if (
             i + 1 < len(lines)
             and _split_md_table_row(raw_line) is not None
-            and re.match(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$", lines[i + 1])
+            and re.match(
+                r"^\s*\|?\s*(?::?-{2,}:?|:-:?|-:)\s*(?:\|\s*(?::?-{2,}:?|:-:?|-:)\s*)+\|?\s*$",
+                lines[i + 1],
+            )
         ):
             tbl = [raw_line, lines[i + 1]]
             j = i + 2

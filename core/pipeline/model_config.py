@@ -103,6 +103,12 @@ def get_thinking_level(mode: str = "default", model_name: Optional[str] = None) 
     return THINKING_LEVEL_DEFAULT_GEN4 if is_gen4 else THINKING_LEVEL_DEFAULT_LEGACY
 
 
-def get_generation_config(target_mode: str = "default") -> SimpleNamespace:
+def get_generation_config(target_mode: str = "default", model_name: Optional[str] = None) -> SimpleNamespace:
     """Return lightweight generation settings namespace consumed by `CoreBrain`."""
-    return SimpleNamespace(max_output_tokens=16384, temperature=None)
+    active_model = (model_name or get_gemini_model()).lower()
+    norm_mode = (target_mode or "default").strip().lower()
+    if any(tag in active_model for tag in ("gemini-2.5", "gemini-3", "gemini-4")):
+        max_tokens = 65536 if norm_mode in ("deep", "xhigh") else 32768
+    else:
+        max_tokens = 16384
+    return SimpleNamespace(max_output_tokens=max_tokens, temperature=None)

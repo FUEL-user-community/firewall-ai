@@ -570,3 +570,61 @@ def test_w5_ssh_validation_meta_dispatch_vt100_and_pty_pager(monkeypatch, tmp_pa
     assert "[running: …/rulebase/nat]" in rendered_plain
     assert "[10.0.0.1->8.8.8.8:443]" in rendered_plain
     assert "2.4s · 2.5k in (1.5k cached) / 300 out" in rendered_plain
+
+    # Streamed receipts skip duplicate rows while preserving verdict + footer, and read_coalesced_input supports prefill.
+    import neo_cli
+
+    meta_commands._render_turn_output(
+        {
+            "verdict": "Final streamed verdict.",
+            "receipts": [{"tool": "get_device_profile", "status": "success", "duration_ms": 50.0, "args": {}, "raw_output": "ok\n"}],
+            "duration_s": 1.5,
+            "usage": {"input_tokens": 400, "cached_tokens": 0, "output_tokens": 80, "thought_tokens": 0},
+        },
+        receipts_streamed=True,
+    )
+    streamed_plain = parsers.strip_ansi(emitted_inspect[-1])
+    assert "get_device_profile" not in streamed_plain
+    assert "Final streamed verdict." in streamed_plain
+    assert "1.5s · 400 in / 80 out" in streamed_plain
+
+    with meta_commands._brain_turn_signal_guard() as (_ab2, on_status2, _latest2):
+        assert callable(getattr(on_status2, "emit_line", None))
+        on_status2.emit_line("├─ #1 dummy ...... 5.0ms  ok")
+
+    captured_prompts = []
+    monkeypatch.setattr("builtins.input", lambda p="": captured_prompts.append(p) or "rest")
+    monkeypatch.setattr(neo_cli.sys.stdin, "isatty", lambda: False)
+    assert neo_cli.read_coalesced_input("prompt> ", prefill="deep ") == "deep rest"
+    assert captured_prompts == ["prompt> "]
+
+    tbl_center = parsers.render_markdown_ansi(
+        "| # | Rule |\n"
+        "| :-: | :--- |\n"
+        "| 1 | `allow-web` |"
+    )
+    assert ":-:" not in tbl_center and "allow-web" in parsers.strip_ansi(tbl_center)
+    assert (
+        meta_commands._format_receipt_hint(
+            "get_live_config",
+            {"xpath": "/config/devices/entry[@name='localhost.localdomain']/vsys/entry[@name='vsys1']/profiles", "scope": "running"},
+        )
+        == "[running: …/vsys1/profiles]"
+    )
+    assert (
+        meta_commands._format_receipt_hint("get_device_profile", {"include_licenses": True})
+        == "[include_licenses=True]"
+    )
+
+    sig_rendered = parsers.render_markdown_ansi(
+        "[CRIT] config ≠ dataplane ⚠ caveat\n"
+        "[WARN] check this\n"
+        "[INFO] minor note\n"
+        "Literal `[CRIT]` stays pure cyan"
+    )
+    assert f"{parsers.C_BOLD}{parsers.C_RED}[CRIT]{parsers.C_RESET}" in sig_rendered
+    assert f"{parsers.C_YELLOW}[WARN]{parsers.C_RESET}" in sig_rendered
+    assert f"{parsers.C_DIM}[INFO]{parsers.C_RESET}" in sig_rendered
+    assert f"{parsers.C_YELLOW}⚠{parsers.C_RESET}" in sig_rendered
+    assert f"{parsers.C_RED}≠{parsers.C_RESET}" in sig_rendered
+    assert f"{parsers.C_CYAN}[CRIT]{parsers.C_RESET}" in sig_rendered

@@ -94,6 +94,7 @@ class InvestigationState:
     circuit_breaker: CircuitBreaker
     tool_executor: ToolExecutor
     status_callback: Optional[Callable[[str], None]] = None
+    receipt_callback: Optional[Callable[[int, Dict[str, Any]], None]] = None
     abort_event: Optional[threading.Event] = None
     prev_turn_tools: List[str] = field(default_factory=list)
     investigation_trace: List[Dict[str, Any]] = field(default_factory=list)
@@ -404,6 +405,7 @@ class CoreBrain:
         target_device: Optional[str] = None,
         ssh_context: Optional[str] = None,
         sp3_overlay: Optional[str] = None,
+        receipt_callback: Optional[Callable[[int, Dict[str, Any]], None]] = None,
     ) -> InvestigationState:
         trace_id = str(uuid.uuid4())[:DEFAULT_TRACE_ID_LEN]
         max_steps = get_max_steps()
@@ -424,7 +426,10 @@ class CoreBrain:
         effective_mode = target_mode or "default"
         mode = classify_mode(user_query, target_mode=effective_mode)
         thinking_level = get_thinking_level(mode, model_name=getattr(self, "model_name", None))
-        base_config = get_generation_config(target_mode=effective_mode)
+        base_config = get_generation_config(
+            target_mode=effective_mode,
+            model_name=getattr(self, "model_name", None),
+        )
         if temperature is not None:
             base_config.temperature = temperature
 
@@ -438,6 +443,7 @@ class CoreBrain:
             circuit_breaker=circuit_breaker,
             tool_executor=tool_executor,
             status_callback=status_callback,
+            receipt_callback=receipt_callback,
             abort_event=abort_event,
             user_query=user_query,
             ssh_context=(ssh_context or "").strip() or None,
@@ -576,14 +582,20 @@ class CoreBrain:
                 )
                 result.tool_parts.append(exec_result.response_part)
                 state.prev_turn_tools.append(exec_result.tool_name)
-                state.receipts.append({
+                receipt_dict = {
                     "tool": exec_result.tool_name,
                     "args": exec_result.tool_args,
                     "duration_ms": exec_result.duration_ms,
                     "status": exec_result.status,
                     "blocked_by": exec_result.blocked_by,
                     "raw_output": exec_result.raw_output or "",
-                })
+                }
+                state.receipts.append(receipt_dict)
+                if state.receipt_callback:
+                    try:
+                        state.receipt_callback(len(state.receipts), receipt_dict)
+                    except Exception as rcb_err:
+                        logger.debug(f"[{state.trace_id}] Receipt callback error: {rcb_err}")
                 if hasattr(state.circuit_breaker, "track_outcome"):
                     state.circuit_breaker.track_outcome(exec_result.status)
 
@@ -597,8 +609,10 @@ class CoreBrain:
         turn: int,
     ) -> Any:
         tool_names_str = ", ".join(state.prev_turn_tools)
+        n_tools = len(state.prev_turn_tools)
+        label = f"{n_tools} tool results" if n_tools > 2 else tool_names_str
         logger.info(f"[{state.trace_id}] Turn {turn + 1}: feeding back {len(turn_result.tool_parts)} tool result(s) ({tool_names_str})")
-        state.emit(f"Analyzing {tool_names_str}...")
+        state.emit(f"Analyzing {label}...")
 
         message_payload = list(turn_result.tool_parts)
         ceiling_directive = get_ceiling_directive(
@@ -636,6 +650,7 @@ class CoreBrain:
         target_device: Optional[str] = None,
         ssh_context: Optional[str] = None,
         sp3_overlay: Optional[str] = None,
+        receipt_callback: Optional[Callable[[int, Dict[str, Any]], None]] = None,
     ) -> Any:
         """Execute a diagnostic tool loop for `user_query` and return the synthesized verdict."""
         if (user_query or "").strip().lower() in ("/reset", "reset session"):
@@ -656,6 +671,7 @@ class CoreBrain:
             target_device=target_device,
             ssh_context=ssh_context,
             sp3_overlay=sp3_overlay,
+            receipt_callback=receipt_callback,
         )
 
         def _wrap_return(verdict_val: str) -> Any:

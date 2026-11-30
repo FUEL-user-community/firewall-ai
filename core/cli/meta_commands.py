@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from core.cli.parsers import (
@@ -94,7 +95,11 @@ def _format_receipt_hint(tool_name: str, args: Any) -> str:
     if tname == "get_live_config":
         scope = str(args.get("scope") or "running").strip().lower() or "running"
         xp = str(args.get("xpath") or "").strip()
-        segs = [s for s in xp.strip("/").split("/") if s]
+        segs = [
+            re.sub(r"^entry\[@name=['\"]([^'\"]+)['\"]\]$", r"\1", s)
+            for s in xp.strip("/").split("/")
+            if s
+        ]
         short_xp = f"…/{segs[-2]}/{segs[-1]}" if len(segs) > 2 else ("/" + "/".join(segs) if segs else xp)
         core = f"{scope}: {short_xp}" if short_xp else scope
     elif tname in ("test_packet_walk", "test_security_policy", "test_nat_policy", "test_pbf_policy"):
@@ -133,7 +138,8 @@ def _format_receipt_hint(tool_name: str, args: Any) -> str:
             if k != "target_device" and v is not None and not isinstance(v, (dict, list)) and str(v).strip()
         ]
         if len(other) == 1:
-            core = other[0][1]
+            k0, v0 = other[0]
+            core = f"{k0}={v0}" if isinstance(args.get(k0), bool) else v0
         elif len(other) > 1:
             core = ", ".join(f"{k}={v}" for k, v in other[:2])
 
@@ -185,7 +191,43 @@ def _format_turn_footer(result: Dict[str, Any]) -> str:
     return " · ".join(parts)
 
 
-def _render_turn_output(result: Dict[str, Any], show_tools: bool = False) -> None:
+def _format_receipt_row(idx: int, rec: Dict[str, Any], branch: str = "├─") -> str:
+    """Format one receipt tree row with inline key-arg hint, duration, status, and byte/line meta."""
+    tname = rec.get("tool", "unknown")
+    dur = float(rec.get("duration_ms") or 0.0)
+    status = str(rec.get("status") or "ok").lower()
+    s_col = C_GREEN if status == "success" else (C_YELLOW if status in ("blocked", "partial") else C_RED)
+    s_lbl = "ok" if status == "success" else status
+    meta_lbl = _summarize_receipt_meta(str(rec.get("raw_output") or ""))
+    hint = _format_receipt_hint(tname, rec.get("args"))
+    plain_len = len(tname) + (len(hint) + 1 if hint else 0)
+    pad = "." * max(2, 34 - plain_len)
+    hint_seg = f" {C_DIM}{hint}{C_RESET}" if hint else ""
+    return (
+        f"{C_DIM}{branch} #{idx} {C_RESET}{tname}{hint_seg} "
+        f"{C_DIM}{pad} {dur:.1f}ms{C_RESET}  {s_col}{s_lbl}{C_RESET}  {C_DIM}{meta_lbl}{C_RESET}"
+    )
+
+
+def _format_receipt_preview_lines(idx: int, raw_out: str, gutter: str = "│ ") -> List[str]:
+    """Build up to 6 compact preview lines for `--show-tools` / `@trace`."""
+    if not raw_out or not raw_out.strip():
+        return []
+    non_empty = [ln.rstrip() for ln in raw_out.splitlines() if ln.strip()]
+    out_lines = [
+        f"{C_DIM}{gutter}  {pln[:110] + ('...' if len(pln) > 110 else '')}{C_RESET}"
+        for pln in non_empty[:6]
+    ]
+    if len(non_empty) > 6:
+        out_lines.append(f"{C_DIM}{gutter}  (+{len(non_empty) - 6} more lines; use inspect {idx}){C_RESET}")
+    return out_lines
+
+
+def _render_turn_output(
+    result: Dict[str, Any],
+    show_tools: bool = False,
+    receipts_streamed: bool = False,
+) -> None:
     """Print reasoning hint, receipt tree with size/line telemetry, ANSI answer, and turn footer."""
     reasoning = result.get("reasoning") or []
     receipts = result.get("receipts") or []
@@ -193,7 +235,10 @@ def _render_turn_output(result: Dict[str, Any], show_tools: bool = False) -> Non
 
     buf_lines: List[str] = []
     trap_line = _extract_compact_self_trap(reasoning)
-    if trap_line or receipts:
+    if receipts_streamed:
+        if receipts:
+            buf_lines.append("")
+    elif trap_line or receipts:
         if trap_line:
             buf_lines.append(f"{C_DIM}┌─ reasoning{C_RESET}")
             buf_lines.append(f"{C_DIM}│ {trap_line}{C_RESET}")
@@ -209,30 +254,12 @@ def _render_turn_output(result: Dict[str, Any], show_tools: bool = False) -> Non
                 branch = "└─"
             else:
                 branch = "├─"
-            tname = rec.get("tool", "unknown")
-            dur = float(rec.get("duration_ms") or 0.0)
-            status = str(rec.get("status") or "ok").lower()
-            s_col = C_GREEN if status == "success" else (C_YELLOW if status in ("blocked", "partial") else C_RED)
-            s_lbl = "ok" if status == "success" else status
-            raw_out = str(rec.get("raw_output") or "")
-            meta_lbl = _summarize_receipt_meta(raw_out)
-            hint = _format_receipt_hint(tname, rec.get("args"))
-            plain_len = len(tname) + (len(hint) + 1 if hint else 0)
-            pad = "." * max(2, 34 - plain_len)
-            hint_seg = f" {C_DIM}{hint}{C_RESET}" if hint else ""
-            buf_lines.append(
-                f"{C_DIM}{branch} #{idx} {C_RESET}{tname}{hint_seg} {C_DIM}{pad} {dur:.1f}ms{C_RESET}  {s_col}{s_lbl}{C_RESET}  {C_DIM}{meta_lbl}{C_RESET}"
-            )
-            if show_tools and raw_out.strip():
-                non_empty = [ln.rstrip() for ln in raw_out.splitlines() if ln.strip()]
+            buf_lines.append(_format_receipt_row(idx, rec, branch=branch))
+            if show_tools:
                 gutter = "  " if idx == total else "│ "
-                for pln in non_empty[:6]:
-                    snippet = pln[:110] + ("..." if len(pln) > 110 else "")
-                    buf_lines.append(f"{C_DIM}{gutter}  {snippet}{C_RESET}")
-                if len(non_empty) > 6:
-                    buf_lines.append(
-                        f"{C_DIM}{gutter}  (+{len(non_empty) - 6} more lines; use inspect {idx}){C_RESET}"
-                    )
+                buf_lines.extend(
+                    _format_receipt_preview_lines(idx, str(rec.get("raw_output") or ""), gutter=gutter)
+                )
         buf_lines.append("")
 
     buf_lines.append(f"{C_GREEN}{C_BOLD}neo >{C_RESET} {render_markdown_ansi(verdict)}")
@@ -274,14 +301,14 @@ def _print_help(symbiotic: bool = False) -> None:
 _print_quick_menu = _print_help
 
 
-def _format_spinner_line(msg: str) -> str:
+def _format_spinner_line(msg: str, reserve: int = 6) -> str:
     """Collapse newlines, strip markdown emphasis, and clamp below terminal width to avoid soft-wrapping."""
     collapsed = " ".join(str(msg or "").split()).replace("**", "").replace("__", "")
     try:
         cols = shutil.get_terminal_size((80, 24)).columns
     except (OSError, ValueError):
         cols = 80
-    max_len = max(16, min(100, cols - 6))
+    max_len = max(12, min(100, cols - max(6, reserve)))
     if len(collapsed) > max_len:
         return collapsed[: max_len - 3].rstrip() + "..."
     return collapsed
@@ -289,10 +316,26 @@ def _format_spinner_line(msg: str) -> str:
 
 @contextmanager
 def _brain_turn_signal_guard(silent_flag: Optional[List[bool]] = None):
-    """Bind `SIGINT` to `abort_event.set()` and render live spinner status on interactive terminals."""
+    """Bind `SIGINT` to `abort_event.set()`, run a ticker spinner on TTYs, and support live receipt lines."""
     abort_event = threading.Event()
+    stop_event = threading.Event()
+    render_lock = threading.Lock()
     latest_status = [""]
+    frame_idx = [0]
+    started = time.monotonic()
+    frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
     prev_sigint = signal.getsignal(signal.SIGINT)
+    is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+    def _draw_spinner_unlocked() -> None:
+        if silent_flag and silent_flag[0]:
+            return
+        elapsed = int(time.monotonic() - started)
+        suffix = f" ({elapsed}s · ctrl+c)" if elapsed >= 1 else " (ctrl+c)"
+        status = _format_spinner_line(latest_status[0] or "Thinking...", reserve=6 + len(suffix))
+        frame = frames[frame_idx[0] % len(frames)]
+        sys.stdout.write(f"\r\033[2K{C_DIM}  {frame} {status}{suffix}{C_RESET}")
+        sys.stdout.flush()
 
     def _on_sigint(_sig, _frame):
         abort_event.set()
@@ -303,19 +346,42 @@ def _brain_turn_signal_guard(silent_flag: Optional[List[bool]] = None):
                 logger.debug("[CLI] Skipping raw stdout abort marker during SIGINT.")
 
     def _on_status(msg: str) -> None:
-        clean = _format_spinner_line(msg)
-        latest_status[0] = clean
-        if not silent_flag or not silent_flag[0]:
-            sys.stdout.write(f"\r\033[2K{C_DIM}  ⟳ {clean}{C_RESET}")
-            sys.stdout.flush()
+        latest_status[0] = _format_spinner_line(msg)
+        with render_lock:
+            _draw_spinner_unlocked()
+
+    def _emit_live_line(lines: Any) -> None:
+        items = [lines] if isinstance(lines, str) else list(lines)
+        if not items or (silent_flag and silent_flag[0]):
+            return
+        with render_lock:
+            sys.stdout.write("\r\033[2K" + "\n".join(items) + "\n")
+            _draw_spinner_unlocked()
+
+    _on_status.emit_line = _emit_live_line
+
+    ticker: Optional[threading.Thread] = None
+    if is_tty:
+        def _tick() -> None:
+            while not stop_event.wait(0.12):
+                frame_idx[0] += 1
+                with render_lock:
+                    _draw_spinner_unlocked()
+
+        ticker = threading.Thread(target=_tick, name="neo-spinner", daemon=True)
+        ticker.start()
 
     signal.signal(signal.SIGINT, _on_sigint)
     try:
         yield abort_event, _on_status, latest_status
     finally:
+        stop_event.set()
+        if ticker is not None:
+            ticker.join(timeout=0.3)
         signal.signal(signal.SIGINT, prev_sigint)
-        sys.stdout.write("\r\033[2K")
-        sys.stdout.flush()
+        with render_lock:
+            sys.stdout.write("\r\033[2K")
+            sys.stdout.flush()
 
 
 def parse_effort_prefix(query: str) -> tuple[str, str]:
@@ -336,13 +402,21 @@ def _execute_brain_turn(
     sp3_overlay: str = "",
     show_tools: bool = False,
 ) -> Dict[str, Any]:
-    """Run one `CoreBrain.investigate()` turn with `SIGINT` cancellation and render output."""
+    """Run one `CoreBrain.investigate()` turn with `SIGINT` cancellation, live receipts on TTY, and final render."""
     eff_mode = target_mode
     eff_query = query
     if eff_mode == "default":
         eff_mode, eff_query = parse_effort_prefix(query)
 
+    streamed = [False]
     with _brain_turn_signal_guard() as (abort_event, _on_status, _):
+        def _on_receipt(idx: int, rec: Dict[str, Any]) -> None:
+            lines = [_format_receipt_row(idx, rec, branch="├─")]
+            if show_tools:
+                lines.extend(_format_receipt_preview_lines(idx, str(rec.get("raw_output") or ""), gutter="│ "))
+            _on_status.emit_line(lines)
+            streamed[0] = True
+
         investigate_kw: Dict[str, Any] = {
             "status_callback": _on_status,
             "target_device": target_device,
@@ -351,12 +425,14 @@ def _execute_brain_turn(
             "return_details": True,
             "ssh_context": ssh_context,
         }
+        if getattr(sys.stdout, "isatty", lambda: False)():
+            investigate_kw["receipt_callback"] = _on_receipt
         if sp3_overlay:
             investigate_kw["sp3_overlay"] = sp3_overlay
         res = brain.investigate(eff_query, **investigate_kw)
 
     if isinstance(res, dict):
-        _render_turn_output(res, show_tools=show_tools)
+        _render_turn_output(res, show_tools=show_tools, receipts_streamed=streamed[0])
         return res
     print(f"{C_GREEN}{C_BOLD}neo >{C_RESET} {res}\n")
     return {"verdict": str(res), "receipts": [], "reasoning": [], "trace_id": ""}

@@ -15,7 +15,7 @@ import yaml
 logger = logging.getLogger(__name__)
 
 _PROMPTS_PATH = Path(__file__).resolve().parent.parent.parent / "config" / "prompts.yaml"
-_EXPECTED_PROMPTS_SHA = "fa7104e1648874853b80419207b27dd624dcd1d9674386d711040948e5c7c0cc"
+_EXPECTED_PROMPTS_SHA = "3ba8b6db6492a822641f28f792642e1b284d45e40d52d8c1f68fc36bf50e4971"
 
 PROMPT_ASSEMBLY_ORDER = (
     "voice_and_workflow",

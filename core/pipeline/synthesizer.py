@@ -165,6 +165,10 @@ class ResponseSynthesizer:
                     "**Observation:** The model completed without visible prose. Inspect the tool receipts above."
                 )
             final_text = audit_grounded_response(final_text, receipts=receipts)
+            candidates = getattr(response, "candidates", None) or []
+            if candidates and "MAX_TOKENS" in str(getattr(candidates[0], "finish_reason", "") or "").upper():
+                logger.warning(f"[{trace_id}] Model reached max_output_tokens limit; output truncated.")
+                final_text += "\n\n> [Truncated] Model reached max_output_tokens limit; ask to continue or narrow the scope."
             logger.info(f"[{trace_id}] Investigation complete.")
             return final_text
         except Exception as exc:

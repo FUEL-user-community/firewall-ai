@@ -15,6 +15,7 @@ Modes:
 import argparse
 import codecs
 from contextlib import contextmanager
+import ctypes
 import getpass
 import logging
 import os
@@ -56,6 +57,7 @@ from core.cli.parsers import (
     normalize_dual_neo_query,
     parse_dual_plane_split,
     sanitize_ssh_capture,
+    strip_ansi,
 )
 from core.cli.pty_ops import (
     _safe_pty_write,
@@ -85,9 +87,36 @@ def _rl_prompt(prompt_str: str) -> str:
     return re.sub(r"(\x1b\[[0-9;]*m)", "\x01\\1\x02", prompt_str)
 
 
-def read_coalesced_input(prompt_str: str) -> str:
+def _sync_readline_size() -> None:
+    """Ask GNU `readline` to re-read terminal dimensions so column wrapping stays aligned."""
+    if os.name != "posix":
+        return
+    rl = sys.modules.get("readline")
+    rl_file = getattr(rl, "__file__", None) if rl is not None else None
+    if not rl_file:
+        return
+    try:
+        ctypes.CDLL(rl_file).rl_resize_terminal()
+    except (OSError, AttributeError):
+        logger.debug("[CLI] Skipping readline terminal resize sync.")
+
+
+def read_coalesced_input(prompt_str: str, prefill: str = "") -> str:
     """Read operator prompt and coalesce pasted multi-line bursts on POSIX TTYs within 50ms."""
-    first = input(_rl_prompt(prompt_str))
+    rl = sys.modules.get("readline") if (os.name == "posix" and sys.stdin.isatty()) else None
+    used_hook = False
+    if rl is not None:
+        _sync_readline_size()
+        if prefill and hasattr(rl, "set_startup_hook") and hasattr(rl, "insert_text"):
+            rl.set_startup_hook(lambda: rl.insert_text(prefill))
+            used_hook = True
+    try:
+        first = input(_rl_prompt(prompt_str))
+    finally:
+        if used_hook:
+            rl.set_startup_hook(None)
+    if prefill and not used_hook:
+        first = prefill + first
     if os.name != "posix" or not sys.stdin.isatty():
         return first
     import select
@@ -532,6 +561,7 @@ def run_symbiotic_ssh(
     stdin_fd = sys.stdin.fileno()
     is_tty = os.isatty(stdin_fd)
     orig_termios = termios.tcgetattr(stdin_fd) if is_tty else None
+    prev_winch = signal.getsignal(signal.SIGWINCH)
     raw_active = [False]
 
     def _enter_raw() -> None:
@@ -544,14 +574,31 @@ def run_symbiotic_ssh(
             termios.tcsetattr(stdin_fd, termios.TCSADRAIN, orig_termios)
             raw_active[0] = False
 
+    master_fd, slave_fd = pty.openpty()
+
+    def _sync_winsize() -> None:
+        if is_tty:
+            try:
+                packed = fcntl.ioctl(stdin_fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+                fcntl.ioctl(master_fd, termios.TIOCSWINSZ, packed)
+            except OSError as ws_err:
+                logger.debug(f"[SSH] Window size ioctl skipped: {ws_err}")
+        _sync_readline_size()
+
+    def _on_winch(_s, _f) -> None:
+        _sync_winsize()
+
     @contextmanager
     def _cooked_guard():
         was_raw = raw_active[0]
         if was_raw:
             _leave_raw()
+        signal.signal(signal.SIGWINCH, prev_winch)
         try:
             yield
         finally:
+            signal.signal(signal.SIGWINCH, _on_winch)
+            _sync_winsize()
             if was_raw:
                 _enter_raw()
 
@@ -566,23 +613,11 @@ def run_symbiotic_ssh(
     tls_unverified = not resolve_verify_ssl()
     _render_startup_banner(target_disp=target_disp, brain=brain, symbiotic=True, quiet=quiet)
 
-    master_fd, slave_fd = pty.openpty()
-
-    def _sync_winsize() -> None:
-        if not is_tty:
-            return
-        try:
-            packed = fcntl.ioctl(stdin_fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
-            fcntl.ioctl(master_fd, termios.TIOCSWINSZ, packed)
-        except OSError as ws_err:
-            logger.debug(f"[SSH] Window size ioctl skipped: {ws_err}")
-
     _sync_winsize()
     proc = _spawn_ssh_with_ctty(ssh_argv, slave_fd)
     os.close(slave_fd)
 
-    prev_winch = signal.getsignal(signal.SIGWINCH)
-    signal.signal(signal.SIGWINCH, lambda _s, _f: _sync_winsize())
+    signal.signal(signal.SIGWINCH, _on_winch)
 
     authenticated = False
     ssh_ring = ""
@@ -672,29 +707,35 @@ def run_symbiotic_ssh(
                         _flush_short_echo()
                         prefill = dual_split["prefill"]
                         with _cooked_guard():
-                            sys.stdout.write(f" {C_CYAN}{op_char} @{C_RESET} ")
+                            sys.stdout.write("\n")
                             sys.stdout.flush()
-                            try:
-                                rest = read_coalesced_input("") if not prefill or not dual_split["has_newline"] else ""
-                                neo_part = (prefill + rest).strip()
-                            except (EOFError, KeyboardInterrupt):
-                                cancelled = True
-                                print(f"\n{C_DIM}[dual-plane cancelled]{C_RESET}")
+                            prompt_dp = f"  {C_CYAN}{op_char} @{C_RESET} "
+                            if prefill and dual_split["has_newline"]:
+                                sys.stdout.write(f"{prompt_dp}{prefill}\n")
+                                sys.stdout.flush()
+                                neo_part = prefill.strip()
+                            else:
+                                try:
+                                    neo_part = read_coalesced_input(prompt_dp, prefill=prefill).strip()
+                                except (EOFError, KeyboardInterrupt):
+                                    cancelled = True
+                                    print(f"\n{C_DIM}[dual-plane cancelled]{C_RESET}")
                     else:
                         if not _safe_pty_write(master_fd, ssh_cmd.encode("utf-8")):
                             break
                         _flush_short_echo()
                         with _cooked_guard():
                             pre_q = dual_split["neo_query"]
-                            sys.stdout.write(f" {C_CYAN}{op_char} @{C_RESET} {pre_q}")
+                            sys.stdout.write("\n")
                             sys.stdout.flush()
+                            prompt_dp = f"  {C_CYAN}{op_char} @{C_RESET} "
                             if dual_split["has_newline"]:
-                                sys.stdout.write("\n")
+                                sys.stdout.write(f"{prompt_dp}{pre_q}\n")
                                 sys.stdout.flush()
-                                neo_part = pre_q
+                                neo_part = pre_q.strip()
                             else:
                                 try:
-                                    neo_part = (pre_q + read_coalesced_input("")).strip()
+                                    neo_part = read_coalesced_input(prompt_dp, prefill=pre_q).strip()
                                 except (EOFError, KeyboardInterrupt):
                                     cancelled = True
                                     print(f"\n{C_DIM}[dual-plane cancelled]{C_RESET}")
@@ -732,17 +773,23 @@ def run_symbiotic_ssh(
 
                 if authenticated and echo_mode is not None and echoed_after_prompt == "" and in_bytes.startswith(b"@"):
                     prefill = in_bytes[1:].decode("utf-8", errors="replace").strip("\r\n")
+                    prompt_line = strip_ansi(tail_buf.rsplit("\n", 1)[-1]).rstrip("\r")
+                    inline_prompt = f"{prompt_line}{C_CYAN}@{C_RESET} "
                     with _cooked_guard():
-                        sys.stdout.write(f"{C_CYAN}@{C_RESET} ")
-                        sys.stdout.flush()
                         cancelled = False
-                        try:
-                            rest = read_coalesced_input("") if not in_bytes.endswith((b"\r", b"\n")) else ""
-                            inline_cmd = (prefill + rest).strip()
-                        except (EOFError, KeyboardInterrupt):
-                            inline_cmd = ""
-                            cancelled = True
-                            print()
+                        if in_bytes.endswith((b"\r", b"\n")):
+                            sys.stdout.write(f"\r\033[2K{inline_prompt}{prefill}\n")
+                            sys.stdout.flush()
+                            inline_cmd = prefill.strip()
+                        else:
+                            sys.stdout.write("\r\033[2K")
+                            sys.stdout.flush()
+                            try:
+                                inline_cmd = read_coalesced_input(inline_prompt, prefill=prefill).strip()
+                            except (EOFError, KeyboardInterrupt):
+                                inline_cmd = ""
+                                cancelled = True
+                                print()
 
                         if inline_cmd:
                             try:
