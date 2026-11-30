@@ -44,7 +44,6 @@ class CommandFilter:
         "request license info",
         "request system software check",
         "request system info",
-        "show config diff",
         "show config list changes",
     )
 
@@ -54,7 +53,6 @@ class CommandFilter:
         "<show><interface>hardware</interface></show>",
         "<show><arp><entry name='all'/></arp></show>",
         "<show><mac>all</mac></show>",
-        "<show><config><diff/></config></show>",
         "<show><config><list><changes/></list></config></show>",
     )
 

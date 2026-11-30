@@ -24,6 +24,7 @@ from core.safety.policy_engine import PolicyEngine
 class _FakeClient:
     def __init__(self, op_fn=None, get_fn=None, show_fn=None, vsys="vsys1"):
         self.op_calls = []
+        self.op_timeouts = []
         self.get_calls = []
         self.show_calls = []
         self._op_fn = op_fn or (lambda _cmd: (200, "<response status='success'><result/></response>"))
@@ -34,6 +35,7 @@ class _FakeClient:
 
     def execute_op(self, cmd: str, timeout: int = 15):
         self.op_calls.append(cmd)
+        self.op_timeouts.append(timeout)
         return self._op_fn(cmd)
 
     def execute_get(self, xpath: str, timeout: int = 15):
@@ -256,6 +258,7 @@ def test_normalize_cli_and_rule_hit_counts_vsys(monkeypatch) -> None:
     monkeypatch.setattr(panos_posture.PanOSClientPool, "get_instance", classmethod(lambda cls: _FakePool(client)))
     panos_posture.get_rule_hit_counts()
     assert client.op_calls and '<entry name="vsys2">' in client.op_calls[0]
+    assert client.op_timeouts == [30]
 
 
 def test_native_thoughts_peripheral_state_and_classify_mode(monkeypatch) -> None:
@@ -441,6 +444,31 @@ def test_widened_config_hooks_and_audit_grounded_response(monkeypatch) -> None:
         ],
     )
     assert clean == "Verified [Step 1] and [Step 2] with permitted-ip."
+
+    def fake_show_absent(xpath: str):
+        if xpath.endswith("/address"):
+            return 400, "<response status='error'><msg>No such node</msg></response>"
+        if xpath.endswith("/rulebase/security/rules"):
+            return 200, "<response status='success'><result><rules><entry name='r1'/></rules></result></response>"
+        if xpath.endswith("/default-security-rules"):
+            return 400, "<response status='error'><msg>No such node</msg></response>"
+        if xpath.endswith("/service"):
+            return 400, "<response status='error'><msg>Invalid XPath syntax</msg></response>"
+        return 200, "<response status='success'><result/></response>"
+
+    absent_client = _FakeClient(show_fn=fake_show_absent)
+    monkeypatch.setattr(panos_config, "_get_pool", lambda: _FakePool(absent_client))
+
+    addr_out = panos_config.get_live_config("/config/devices/entry/vsys/entry/address")
+    assert addr_out.startswith("# config_scope: running\n")
+    assert "absent: true" in addr_out
+    assert not addr_out.startswith("ERROR:")
+
+    sec_absent_def = panos_config.get_live_config("/config/devices/entry/vsys/entry/rulebase/security/rules")
+    assert "# No overrides configured (native PAN-OS defaults: intrazone-default=allow, interzone-default=deny)" in sec_absent_def
+
+    bad_err = panos_config.get_live_config("/config/devices/entry/vsys/entry/service")
+    assert bad_err.startswith("ERROR: [get_live_config]")
 
 
 def test_open_minded_wall_allows_over_14_steps_without_turn_leak(monkeypatch) -> None:
@@ -634,14 +662,81 @@ def test_emergency_wall_and_mid_turn_breaker_parity(monkeypatch) -> None:
     out2 = brain2.investigate("parallel break test", return_details=True)
     assert out2["verdict"].startswith("[HALTED] Investigation halted by Safety Governor")
     assert len(out2["receipts"]) == 2
+    assert brain2.get_resident_memory_snapshot() == []
     reflection_payload, reflection_disabled = fail_sent[-1]
     assert reflection_disabled is True
     fn_resps = [p for p in reflection_payload if getattr(p, "function_response", None) is not None]
     assert len(fn_resps) == 3
     assert "[Step 1 | FAILED]" in fn_resps[0].function_response.response["result"]
     assert "[Step 2 | FAILED]" in fn_resps[1].function_response.response["result"]
-    assert "[HALTED]" in fn_resps[2].function_response.response["result"]
+    assert "[HALTED] FAILURE SPIRAL DETECTED" in fn_resps[2].function_response.response["result"]
     assert "FAILURE SPIRAL DETECTED" in str(reflection_payload[-1])
+    assert "2 consecutive" not in str(reflection_payload[-1])
+
+    # Verified max_steps mid-turn halt: records partial report to resident memory without numeric cap leaks.
+    verified_sent = []
+
+    def ok_probe(idx: str) -> str:
+        return f"sw-version: 11.1.4\nok:{idx}"
+
+    class _MaxStepsHaltChat:
+        def send_message(self, payload, disable_tools=False):
+            verified_sent.append((payload, disable_tools))
+            if disable_tools:
+                return SimpleNamespace(
+                    text="Partial findings from steps 1-2; step 3 remaining.",
+                    parts=[SimpleNamespace(text="Partial findings from steps 1-2; step 3 remaining.", function_call=None)],
+                )
+            return SimpleNamespace(
+                text="",
+                parts=[
+                    SimpleNamespace(text="", function_call=SimpleNamespace(name="ok_probe", args={"idx": "1"})),
+                    SimpleNamespace(text="", function_call=SimpleNamespace(name="ok_probe", args={"idx": "2"})),
+                    SimpleNamespace(text="", function_call=SimpleNamespace(name="ok_probe", args={"idx": "3"})),
+                ],
+            )
+
+    class _MaxStepsHaltModel:
+        def start_chat(self, **_kw):
+            return _MaxStepsHaltChat()
+
+    monkeypatch.setattr(
+        brain_mod,
+        "CircuitBreaker",
+        lambda **kw: orig_cb(max_steps=2, max_loops=4, max_consecutive_failures=12),
+    )
+
+    brain3 = CoreBrain.__new__(CoreBrain)
+    brain3.api_key = "fake"
+    brain3.model = _MaxStepsHaltModel()
+    brain3.model_name = "gemini-4-neon"
+    brain3.tools = [ok_probe]
+    brain3.keeper = SimpleNamespace(get_tools=lambda: [ok_probe])
+    brain3.policy = PolicyEngine("READ_ONLY")
+    brain3.hitl = None
+    brain3.synthesizer = ResponseSynthesizer()
+    brain3.license_context = ""
+    brain3._resident_memory = []
+    brain3._session_facts = {}
+    brain3._memory_lock = threading.Lock()
+
+    out3 = brain3.investigate("sweep all tools", return_details=True)
+    assert out3["verdict"].startswith("[HALTED] Investigation halted by Safety Governor")
+    assert len(out3["receipts"]) == 2
+    mem3 = brain3.get_resident_memory_snapshot()
+    assert len(mem3) == 1
+    assert mem3[0]["tools"] == ["ok_probe:success", "ok_probe:success"]
+    assert mem3[0]["reply"].startswith("[PARTIAL — HALTED]\nPartial findings from steps 1-2")
+    assert brain3._session_facts["default"]["sw_version"] == "11.1.4"
+
+    halt_payload, halt_disabled = verified_sent[-1]
+    assert halt_disabled is True
+    halt_fn_resps = [p for p in halt_payload if getattr(p, "function_response", None) is not None]
+    assert len(halt_fn_resps) == 3
+    assert "[HALTED] MAXIMUM STEP BUDGET REACHED" in halt_fn_resps[2].function_response.response["result"]
+    assert "(2)" not in halt_fn_resps[2].function_response.response["result"]
+    assert "MAXIMUM STEP BUDGET REACHED" in str(halt_payload[-1])
+    assert "(2)" not in str(halt_payload[-1])
 
     fake_types = SimpleNamespace(
         AutomaticFunctionCallingConfig=lambda **kw: ("AFC", kw),
@@ -718,6 +813,7 @@ def test_macro_partial_outcome_and_app_tools_cleanup() -> None:
     assert "routing_static" not in mounted_names
     assert "routing_bgp" not in mounted_names
     for removed in (
+        "config_diff",
         "find_command",
         "test_wildfire_reg",
         "sdwan_status",

@@ -88,7 +88,7 @@ def audit_grounded_response(text: str, receipts: Optional[list] = None) -> str:
         for r in success_recs:
             tname = str(r.get("tool") or "").lower()
             args = r.get("args") or {}
-            if tname in ("get_device_profile", "config_diff", "config_list_changes") or tname.startswith("test_"):
+            if tname in ("get_device_profile", "config_list_changes") or tname.startswith("test_"):
                 verified_state = True
                 break
             if tname == "execute_operational_command":

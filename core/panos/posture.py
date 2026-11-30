@@ -552,7 +552,7 @@ def get_rule_hit_counts(
     xml_cmd = tostring(cmd, encoding="unicode")
 
     try:
-        status, res_xml = client.execute_op(xml_cmd)
+        status, res_xml = client.execute_op(xml_cmd, timeout=30)
         if status != 200:
             return f"ERROR: [get_rule_hit_counts] PAN-OS returned HTTP {status}: {res_xml[:400]}"
         if not res_xml:

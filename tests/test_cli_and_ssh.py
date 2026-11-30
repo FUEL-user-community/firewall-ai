@@ -110,7 +110,8 @@ def test_meta_commands_walk_macro_diff_delta_export(monkeypatch, tmp_path) -> No
     joined = "\n".join(emitted)
     assert "walk:10.0.0.1->1.1.1.1" in joined
     assert "op:show system info" in joined
-    assert "op:<show><config><diff/></config></show>" in joined
+    assert "op:<show><config><list><changes/></list></config></show>" in joined
+    assert "<diff/>" not in joined
     assert "delta:drop:2.0" in joined
     assert report_path.is_file() and "All good" in report_path.read_text(encoding="utf-8")
 

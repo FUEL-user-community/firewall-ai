@@ -121,6 +121,12 @@ def _validate_xpath(xpath: str) -> Tuple[bool, str]:
     return True, clean_xpath
 
 
+def _is_no_such_node(xml_text: str) -> bool:
+    """Return True strictly when PAN-OS reports an absent optional config branch (`No such node`)."""
+    err = extract_panos_xml_error(xml_text or "")
+    return bool(err and "no such node" in err.lower())
+
+
 def _fetch_config_xml(client, xpath: str, scope: str) -> Tuple[int, str]:
     """Fetch config XML from committed running (`execute_show`) or candidate (`execute_get`)."""
     if scope == "running" and hasattr(client, "execute_show"):
@@ -152,10 +158,15 @@ def _build_sibling_config_context(
         sibling_xpath = norm_raw.rsplit("/security", 1)[0] + "/default-security-rules"
         try:
             st, sib_xml = _fetch_config_xml(client, sibling_xpath, scope)
+            header = f"\n# --- SIBLING BRANCH: {sibling_xpath} ---\n"
+            if scope == "running" and _is_no_such_node(sib_xml):
+                return (
+                    header
+                    + "# No overrides configured (native PAN-OS defaults: intrazone-default=allow, interzone-default=deny)\n"
+                )
             if st != 200 or not sib_xml or sib_xml == primary_xml or extract_panos_xml_error(sib_xml):
                 return ""
             sib_yaml = sanitizer.convert_string(sib_xml)
-            header = f"\n# --- SIBLING BRANCH: {sibling_xpath} ---\n"
             if not sib_yaml or sib_yaml.strip() in (
                 "response:\n  '@status': success\n  result: ''",
                 "response:\n  result: ''",
@@ -282,6 +293,14 @@ def get_live_config(
         logger.info(f"Fetching config ({query_scope}) for xpath: {clean_xpath} on {target_device or 'default'}")
 
         status_code, result = _fetch_config_xml(client, clean_xpath, query_scope)
+        if query_scope == "running" and _is_no_such_node(result):
+            sanitizer = ToxicXmlSanitizer()
+            sibling_ctx = _build_sibling_config_context(client, clean_xpath, "", sanitizer, scope=query_scope)
+            return (
+                f"# config_scope: {query_scope}\n"
+                f"# Configuration branch '{clean_xpath}' is empty (node absent in running config).\n"
+                f"absent: true{sibling_ctx}"
+            )
         if status_code != 200:
             return f"ERROR: [get_live_config] Failed to retrieve configuration at '{clean_xpath}': HTTP {status_code}"
         if not result:

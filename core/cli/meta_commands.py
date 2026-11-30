@@ -111,7 +111,7 @@ def _print_help(symbiotic: bool = False) -> None:
         f"  {C_CYAN}{pfx}profile{C_RESET}               Capture lean device profile (EoL, HA, Panorama, diffs, licenses)\n"
         f"  {C_CYAN}{pfx}walk <s> <d> [p] [pr]{C_RESET} Run local 6-stage SP3 packet walk ($0.00)\n"
         f"  {C_CYAN}{pfx}macro [name|list]{C_RESET}     Run a read-only bundle from config/commands.yaml\n"
-        f"  {C_CYAN}{pfx}diff{C_RESET}                  Show pending candidate config changes & diff\n"
+        f"  {C_CYAN}{pfx}diff{C_RESET}                  List uncommitted candidate config changes\n"
         f"  {C_CYAN}{pfx}delta [aspect] [sec]{C_RESET}  Show read-only dp0 counter deltas over a short window\n"
         f"  {C_CYAN}{pfx}export [file.md]{C_RESET}      Save last report & receipts to scrubbed Markdown\n"
         f"  {C_CYAN}{pfx}why{C_RESET}                   Show the model's reasoning trace from the last answer\n"
@@ -253,10 +253,10 @@ def _handle_diff(target_device: Optional[str]) -> None:
     from core.panos.ops import execute_operational_command
 
     changes = execute_operational_command("<show><config><list><changes/></list></config></show>", target_device=target_device)
-    diff = execute_operational_command("<show><config><diff/></config></show>", target_device=target_device)
     _emit_or_page(
         f"{C_BOLD}── CANDIDATE CHANGES ──{C_RESET}\n{changes}\n\n"
-        f"{C_BOLD}── CONFIG DIFF ──{C_RESET}\n{diff}\n"
+        f"{C_DIM}Note: PAN-OS `show config diff` is SSH-CLI only; run it directly in the SSH pane "
+        f"or compare specific safe XPaths with `get_live_config(scope='running'|'candidate')`.{C_RESET}\n"
     )
 
 

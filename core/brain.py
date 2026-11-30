@@ -36,6 +36,7 @@ from core.pipeline.prompt_assembler import (
     get_ceiling_directive,
     get_system_prompt,
     resolve_target_device,
+    sanitize_circuit_breaker_reason,
 )
 from core.pipeline.synthesizer import ResponseSynthesizer
 from core.pipeline.tool_executor import ToolExecutor
@@ -295,7 +296,7 @@ class CoreBrain:
         return "\n".join(lines)
 
     def _record_resident_turn(self, query: str, receipts: list, reply: str) -> None:
-        tool_summaries = [f"{r.get('tool', 'unknown')}:{r.get('status', 'ok')}" for r in (receipts or [])[:40]]
+        tool_summaries = [f"{r.get('tool', 'unknown')}:{r.get('status', 'ok')}" for r in (receipts or [])[:100]]
         clean_reply = (reply or "").strip()
         if len(clean_reply) > 4000:
             clean_reply = clean_reply[:3997] + "..."
@@ -588,6 +589,7 @@ class CoreBrain:
             except CircuitBreakerError as cbe:
                 logger.error(f"[{state.trace_id}] Circuit Breaker tripped at turn {turn + 1}: {cbe}")
                 try:
+                    safe_reason = sanitize_circuit_breaker_reason(str(cbe))
                     all_fcs = [
                         p.function_call
                         for p in (getattr(response, "parts", None) or [])
@@ -595,12 +597,24 @@ class CoreBrain:
                     ]
                     reflection_payload: List[Any] = list(turn_result.tool_parts)
                     for fc in all_fcs[len(turn_result.tool_parts):]:
-                        reflection_payload.append(make_function_response_part(fc.name, f"[HALTED] {cbe}"))
-                    reflection_payload.append(build_circuit_breaker_reflection_prompt(str(cbe)))
+                        reflection_payload.append(make_function_response_part(fc.name, f"[HALTED] {safe_reason}"))
+                    reflection_payload.append(build_circuit_breaker_reflection_prompt(safe_reason))
                     partial = self._execute_with_quota_retry(
                         lambda rp=reflection_payload: chat.send_message(rp, disable_tools=True),
                         operation_name="circuit break reflection",
                     )
+                    partial_text = (getattr(partial, "text", None) or "").strip()
+                    has_verified = any(
+                        str(r.get("status") or "").lower() in ("success", "partial")
+                        for r in state.receipts
+                    )
+                    if partial_text and has_verified:
+                        self._update_session_facts(state.target_device, state.receipts)
+                        self._record_resident_turn(
+                            state.user_query,
+                            state.receipts,
+                            f"[PARTIAL — HALTED]\n{partial_text}",
+                        )
                     return _wrap_return(f"[HALTED] Investigation halted by Safety Governor\n\n{partial.text}")
                 except Exception:
                     return _wrap_return(f"[HALTED] {cbe}")

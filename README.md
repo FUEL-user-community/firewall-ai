@@ -7,7 +7,7 @@ Neo Node runs an out-of-band PAN-OS diagnostic loop inside a single local termin
 ```text
 Operator Input (-q / REPL / --ssh @, + @, | @ / bash neo_tmux.sh)
   -> CoreBrain (Gemini v2 native thinking + 3-section SHA-256 prompts.yaml + <peripheral_device_state> + 10-turn memory)
-  -> ToolKeeper (68 flat read-only tools: 14 native + 54 YAML) -> ToolExecutor (CircuitBreaker, PolicyEngine, TOOL_SCHEMAS, 32k-char cap, Scrubber)
+  -> ToolKeeper (67 flat read-only tools: 14 native + 53 YAML) -> ToolExecutor (CircuitBreaker, PolicyEngine, TOOL_SCHEMAS, 32k-char cap, Scrubber)
   -> PanOSClient (leaf SHA-256 TLS pin + normalize_panos_op_cli + XML-API op/log/report/config + 6-stage SP3 test_packet_walk + t1-t0 get_counter_delta)
   -> ToxicXmlSanitizer (XML -> attribute-preserving YAML) + ANSI Receipt Tree + less -RFX Pager
 ```
@@ -61,7 +61,7 @@ Inside the standalone REPL use `/cmd`; inside `--ssh` use `@ <question>` at colu
 | `<ssh_cmd> \| @ <question>` | `--ssh` | Run native SSH command first and pipe scrubbed output into Gemini (with SP3 overlay on `test *-policy-match`) |
 | `@walk <s> <d> [p] [pr]` / `/walk ...` | Local (`$0.00`) | Run deterministic 6-stage SP3 packet walk (`Ingress FIB -> PBF -> Pre-NAT FIB -> NAT -> Post-DNAT FIB -> Security Policy`) |
 | `@macro [name\|list]` / `/macro ...` | Local (`$0.00`) | Run a read-only command bundle from `config/commands.yaml` |
-| `@diff` / `/diff` | Local (`$0.00`) | Show pending candidate changes and XML-API config diff |
+| `@diff` / `/diff` | Local (`$0.00`) | List uncommitted candidate config changes |
 | `@delta [aspect] [sec]` / `/delta ...` | Local (`$0.00`) | Measure cumulative `t1 - t0` `dp0` global counter deltas in Python (does not mutate shared `delta yes` state) |
 | `@export [file.md]` / `/export ...` | Local | Save the last report and receipt table as scrubbed Markdown |
 | `@why` / `/why` | Local | Print the model's native reasoning trace from the last turn |
@@ -72,7 +72,7 @@ Inside the standalone REPL use `/cmd`; inside `--ssh` use `@ <question>` at colu
 
 ## Safety Model & Boundaries
 
-* **Unconditionally Read-Only CLI & XML-API Surface:** `CommandFilter` allows only `show`, `test`, `find command`, bounded `ping` (`count 1..20`, `size 1..1500`), `traceroute`, narrow `show config diff` / `show config list changes`, and 3 exact read-only `request` commands (`request license info`, `request system software check`, `request system info`), while XML-API `type=log` and `type=report` queries run through `core/panos/logs.py`. Full `show config running`/`candidate` dumps, `debug`, `set`, `delete`, `clear`, and shell chaining (`; & \` $`) are blocked regardless of `POLICY_MODE`.
+* **Unconditionally Read-Only CLI & XML-API Surface:** `CommandFilter` allows only `show`, `test`, `find command`, bounded `ping` (`count 1..20`, `size 1..1500`), `traceroute`, narrow `show config list changes`, and 3 exact read-only `request` commands (`request license info`, `request system software check`, `request system info`), while XML-API `type=log` and `type=report` queries run through `core/panos/logs.py`. Full `show config running`/`candidate` dumps, `debug`, `set`, `delete`, `clear`, and shell chaining (`; & \` $`) are blocked regardless of `POLICY_MODE`.
 * **Allowlisted Config XPaths:** `get_live_config` enforces `SAFE_XPATH_PREFIXES`, rejects `mgt-config`, `users`, keys/hashes, certificates, `..` traversal, `::` axes, and `|` unions, and deterministically attaches sibling `default-security-rules` and MGT/dataplane shared-L2 subnet warnings.
 * **Sealed Runtime Credentials & Scrubbing:** Secrets load from `.env`, tighten permissions to `0o600` on POSIX, and pop from `os.environ` (including `SCRUBBER_SEED`/`SANITIZER_SEED`) into `_SEALED_VAULT` before spawning OpenSSH (`ForwardAgent=no`, `ClearAllForwardings=yes`, `PermitLocalCommand=no`, `ServerAliveInterval=30`). `core/safety/scrubber.py` redacts raw/reversed/base64/hex/URL credential variants and complete PEM blocks, while `sanitize_ssh_capture()` in `core/cli/parsers.py` also strips truncated PEM blocks from SSH scrollback.
 * **Bounded Execution:** Unfiltered or broad-filter `show session all` / `show session analytics` probes `show session info` first and requires interactive `[y/N]` terminal approval above `2,000` active sessions (fail-closed in non-TTY runs). Tool outputs truncate at `32,768` chars (`NEO_MAX_TOOL_OUTPUT_CHARS`), and `CircuitBreaker` halts runaway step counts (`40`, configurable via `NEO_MAX_STEPS`), consecutive failure spirals, or repeat/oscillation loops.

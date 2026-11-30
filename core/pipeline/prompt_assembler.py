@@ -37,10 +37,27 @@ EMERGENCY_WRAPUP_DIRECTIVE = (
 )
 
 
+def sanitize_circuit_breaker_reason(reason: str) -> str:
+    """Map raw CircuitBreakerError text to a non-numeric category label for model prompts."""
+    low = (reason or "").lower()
+    if "maximum step count" in low or "maximum step budget" in low:
+        return "MAXIMUM STEP BUDGET REACHED"
+    if "failure spiral" in low:
+        return "FAILURE SPIRAL DETECTED"
+    if "cyclic loop" in low:
+        return "CYCLIC LOOP DETECTED"
+    if "alternating loop" in low:
+        return "ALTERNATING LOOP DETECTED"
+    if "loop detected" in low:
+        return "LOOP DETECTED"
+    return "SAFETY GOVERNOR TRIGGERED"
+
+
 def build_circuit_breaker_reflection_prompt(reason: str) -> str:
-    """Format safety-governor halt reflection prompt with the actual halt reason."""
+    """Format safety-governor halt reflection prompt with a non-numeric halt category."""
+    safe_reason = sanitize_circuit_breaker_reason(reason)
     return (
-        f"[SYSTEM: SAFETY GOVERNOR HALTED EXECUTION ({reason}). "
+        f"[SYSTEM: SAFETY GOVERNOR HALTED EXECUTION ({safe_reason}). "
         "Do NOT call any further tools. Produce a PARTIAL REPORT: "
         "1) WHAT_TRIED: List key verified findings from SUCCESS steps. "
         "2) WHY_HALTED: One sentence on why execution stopped. "

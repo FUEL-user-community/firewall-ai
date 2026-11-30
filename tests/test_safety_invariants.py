@@ -30,6 +30,7 @@ from core.safety.policy_engine import PolicyEngine, PolicyViolationError
         "ping count 0 host 1.1.1.1",
         "ping size 65000 host 1.1.1.1",
         "<show><interface><hardware/></interface></show>",
+        "<show><config><diff/></config></show>",
     ],
 )
 def test_command_filter_blocks_dangerous_commands(cmd: str) -> None:
@@ -46,9 +47,7 @@ def test_command_filter_blocks_write_ops_even_under_read_write() -> None:
     "cmd",
     [
         "show system info",
-        "show config diff",
         "show config list changes",
-        "<show><config><diff/></config></show>",
         "<show><config><list><changes/></list></config></show>",
         "<show><interface>hardware</interface></show>",
         "ping count 3 size 64 host 1.1.1.1",

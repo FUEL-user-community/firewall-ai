@@ -56,10 +56,6 @@ panorama_status:
   description: "Show Panorama management server connection status"
   cmd: "show panorama-status"
 
-config_diff:
-  description: "Show uncommitted candidate vs. running configuration diff"
-  cmd: "<show><config><diff/></config></show>"
-
 config_list_changes:
   description: "List uncommitted candidate configuration change paths"
   cmd: "<show><config><list><changes/></list></config></show>"
